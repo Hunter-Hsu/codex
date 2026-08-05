@@ -143,12 +143,14 @@ fn summarizes_managed_workspace_write_permission_profile() {
             FileSystemSandboxEntry {
                 path: FileSystemPath::Path { path: cwd.clone() },
                 access: FileSystemAccessMode::Write,
+                missing_path_behavior: None,
             },
             FileSystemSandboxEntry {
                 path: FileSystemPath::Path {
                     path: cache_root.clone(),
                 },
                 access: FileSystemAccessMode::Write,
+                missing_path_behavior: None,
             },
         ]),
         NetworkSandboxPolicy::Restricted,
@@ -211,6 +213,7 @@ async fn config_summary_entries_include_runtime_workspace_roots() {
         session_id: SessionId::new(),
         thread_id: ThreadId::new(),
         forked_from_id: None,
+        parent_thread_id: None,
         thread_source: None,
         thread_name: None,
         model: "gpt-5.4".to_string(),

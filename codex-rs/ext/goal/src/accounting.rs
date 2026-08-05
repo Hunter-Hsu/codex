@@ -6,10 +6,13 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
+use tokio::sync::Semaphore;
+use tokio::sync::SemaphorePermit;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct GoalAccountingState {
     inner: Mutex<GoalAccountingInner>,
+    progress_accounting_lock: Semaphore,
 }
 
 #[derive(Debug)]
@@ -81,6 +84,28 @@ impl GoalAccountingState {
 
     pub(crate) fn current_turn_id(&self) -> Option<String> {
         self.inner().current_turn_id.clone()
+    }
+
+    /// Acquires the per-thread progress-accounting permit.
+    ///
+    /// Hold the returned permit from before taking a progress snapshot until after the persistent
+    /// usage write has succeeded and the snapshot has been marked accounted. This serializes
+    /// concurrent tool-completion hooks so only one hook can charge a given token or time delta.
+    pub(crate) async fn progress_accounting_permit(
+        &self,
+    ) -> Result<SemaphorePermit<'_>, tokio::sync::AcquireError> {
+        self.progress_accounting_lock.acquire().await
+    }
+
+    pub(crate) fn turn_is_current_active_goal(&self, turn_id: &str) -> bool {
+        let inner = self.inner();
+        if inner.current_turn_id.as_deref() != Some(turn_id) {
+            return false;
+        }
+        let Some(turn) = inner.turns.get(turn_id) else {
+            return false;
+        };
+        turn.account_tokens && turn.active_goal_id.is_some()
     }
 
     pub(crate) fn record_token_usage(
@@ -276,17 +301,30 @@ impl GoalAccountingState {
     }
 }
 
+impl Default for GoalAccountingState {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(GoalAccountingInner::default()),
+            progress_accounting_lock: Semaphore::new(/*permits*/ 1),
+        }
+    }
+}
+
 fn token_delta_since_last_accounting(last: &TokenUsage, current: &TokenUsage) -> i64 {
     let delta = TokenUsage {
         input_tokens: current.input_tokens.saturating_sub(last.input_tokens),
         cached_input_tokens: current
             .cached_input_tokens
             .saturating_sub(last.cached_input_tokens),
+        cache_write_input_tokens: current
+            .cache_write_input_tokens
+            .saturating_sub(last.cache_write_input_tokens),
         output_tokens: current.output_tokens.saturating_sub(last.output_tokens),
         reasoning_output_tokens: current
             .reasoning_output_tokens
             .saturating_sub(last.reasoning_output_tokens),
         total_tokens: current.total_tokens.saturating_sub(last.total_tokens),
+        codex_rollout_budget_units: None,
     };
     goal_token_delta_for_usage(&delta)
 }
