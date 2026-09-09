@@ -15,9 +15,13 @@ use codex_app_server_protocol::ItemStartedNotification;
 use codex_app_server_protocol::JSONRPCError;
 use codex_app_server_protocol::RawResponseCompletedNotification;
 use codex_app_server_protocol::RequestId;
+use codex_app_server_protocol::ResponseUsageMetadata;
 use codex_app_server_protocol::ThreadCompactStartParams;
 use codex_app_server_protocol::ThreadCompactStartResponse;
+use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadResumeParams;
+use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::TokenUsageBreakdown;
@@ -29,6 +33,7 @@ use codex_config::types::AuthCredentialsStoreMode;
 use codex_features::Feature;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
+use codex_utils_absolute_path::test_support::PathExt;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
 use pretty_assertions::assert_eq;
@@ -244,23 +249,43 @@ async fn thread_compact_start_triggers_compaction_and_returns_empty_response() -
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
+    let seed = responses::sse(vec![
+        responses::ev_assistant_message("seed", "FIRST_REPLY"),
+        responses::ev_completed_with_tokens("seed", /*total_tokens*/ 120),
+    ]);
+    let mut completed = responses::ev_completed_with_tokens("r1", /*total_tokens*/ 200);
+    completed["response"]["usage_metadata"] = serde_json::json!({ "amount": "0.125" });
+    completed["response"]["usage"]["extra"] = serde_json::json!({ "label": "example" });
+    let expected_metadata = completed["response"]["usage"].clone();
     let sse = responses::sse(vec![
         responses::ev_assistant_message("m1", "MANUAL_COMPACT_SUMMARY"),
-        responses::ev_completed_with_tokens("r1", /*total_tokens*/ 200),
+        completed,
     ]);
-    responses::mount_sse_sequence(&server, vec![sse]).await;
+    let followup = responses::sse(vec![
+        responses::ev_assistant_message("followup", "FINAL_REPLY"),
+        responses::ev_completed_with_tokens("followup", /*total_tokens*/ 120),
+    ]);
+    let _responses = responses::mount_sse_sequence(&server, vec![seed, sse, followup]).await;
 
     let codex_home = TempDir::new()?;
-    compaction_config(&server.uri(), AUTO_COMPACT_LIMIT).write(codex_home.path())?;
+    let initial_cwd = TempDir::new()?;
+    let updated_cwd = TempDir::new()?;
+    let extra_root = TempDir::new()?;
+    let updated_roots = vec![updated_cwd.path().abs(), extra_root.path().abs()];
+    compaction_config(&server.uri(), /*auto_compact_limit*/ 1_000_000).write(codex_home.path())?;
 
+    // Top-level cwd restoration uses host-native paths, not a foreign executor's paths.
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
+        .without_auto_env()
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
 
     let thread_req = mcp
-        .send_thread_start_request_with_auto_env(ThreadStartParams {
+        .send_thread_start_request(ThreadStartParams {
             model: Some("mock-model".to_string()),
+            cwd: Some(initial_cwd.path().to_string_lossy().into_owned()),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             experimental_raw_events: true,
             ..Default::default()
         })
@@ -268,6 +293,22 @@ async fn thread_compact_start_triggers_compaction_and_returns_empty_response() -
     let ThreadStartResponse { thread, .. } =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(thread_req)).await??;
     let thread_id = thread.id;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread_id.clone(),
+            cwd: Some(updated_cwd.path().to_path_buf()),
+            runtime_workspace_roots: Some(updated_roots.clone()),
+            input: vec![V2UserInput::Text {
+                text: "seed history".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        }),
+    )
+    .await??;
+    mcp.clear_message_buffer();
+
     let compact_id = mcp
         .send_thread_compact_start_request(ThreadCompactStartParams {
             thread_id: thread_id.clone(),
@@ -283,6 +324,7 @@ async fn thread_compact_start_triggers_compaction_and_returns_empty_response() -
     )
     .await??;
     let completed = wait_for_context_compaction_completed(&mut mcp).await?;
+    wait_for_turn_completed(&mut mcp, &started.turn_id).await?;
 
     let ThreadItem::ContextCompaction { id: started_id } = started.item else {
         unreachable!("started item should be context compaction");
@@ -297,9 +339,13 @@ async fn thread_compact_start_triggers_compaction_and_returns_empty_response() -
     assert_eq!(
         raw_completed,
         RawResponseCompletedNotification {
-            thread_id,
+            thread_id: thread_id.clone(),
             turn_id: started.turn_id,
             response_id: "r1".to_string(),
+            usage_metadata: Some(ResponseUsageMetadata {
+                amount: Some("0.125".to_string()),
+                metadata: Some(expected_metadata),
+            }),
             usage: Some(TokenUsageBreakdown {
                 total_tokens: 200,
                 input_tokens: 200,
@@ -309,6 +355,34 @@ async fn thread_compact_start_triggers_compaction_and_returns_empty_response() -
                 reasoning_output_tokens: 0,
             }),
         }
+    );
+
+    // A completed turn after compaction permits bounded replay. Neither this turn nor
+    // resume resends settings, so restoring the updated cwd and roots depends on the
+    // checkpoint; startup metadata does not contain the extra root.
+    send_turn_and_wait(&mut mcp, &thread_id, "continue").await?;
+    timeout(DEFAULT_READ_TIMEOUT, mcp.shutdown_gracefully()).await??;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    let resume_id = mcp
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id,
+            exclude_turns: true,
+            ..Default::default()
+        })
+        .await?;
+    let ThreadResumeResponse {
+        cwd,
+        runtime_workspace_roots,
+        ..
+    } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
+    assert_eq!(
+        (cwd.as_path(), runtime_workspace_roots),
+        (updated_cwd.path(), updated_roots)
     );
 
     Ok(())
