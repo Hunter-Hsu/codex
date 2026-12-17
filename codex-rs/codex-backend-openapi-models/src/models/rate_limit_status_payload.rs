@@ -108,6 +108,8 @@ pub enum PlanType {
     Pro,
     #[serde(rename = "prolite")]
     ProLite,
+    #[serde(rename = "promax")]
+    ProMax,
     #[serde(rename = "free_workspace")]
     FreeWorkspace,
     #[serde(rename = "team")]
@@ -120,6 +122,12 @@ pub enum PlanType {
     Business,
     #[serde(rename = "ent26")]
     Ent26,
+    #[serde(rename = "hc_consumption")]
+    HcConsumption,
+    #[serde(rename = "law")]
+    Law,
+    #[serde(rename = "finserv")]
+    FinServ,
     #[serde(rename = "enterprise_cbp_automation")]
     EnterpriseCbpAutomation,
     #[serde(rename = "enterprise_cbp_usage_based")]
@@ -138,6 +146,10 @@ pub enum PlanType {
     EduPlus,
     #[serde(rename = "edu_pro")]
     EduPro,
+    #[serde(rename = "sci")]
+    Sci,
+    #[serde(rename = "sci_plus")]
+    SciPlus,
     #[serde(rename = "unknown", other)]
     Unknown,
 }

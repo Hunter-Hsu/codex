@@ -35,31 +35,39 @@ use textwrap::core::Word;
 use textwrap::word_splitters::split_words;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::line_truncation::line_width;
 use crate::render::line_utils::push_owned_lines;
+use crate::width::AmbiguousWidth;
 use crate::width::display_width;
 
 /// Projected text keeps source-offset lookup separate from legal grapheme split points.
-struct ProjectedText {
+struct ProjectedText<'a> {
+    original: Option<&'a str>,
     text: String,
     source_boundaries: Vec<(usize, usize)>,
     grapheme_boundaries: Vec<usize>,
 }
 
-/// Replaces halfwidth sound-mark graphemes with equally wide, textwrap-safe placeholders.
+/// Replaces compound graphemes with equally wide, textwrap-safe placeholders.
 ///
 /// Source boundaries recover original byte offsets, while grapheme boundaries keep placeholders
 /// indivisible and preserve leading whitespace as a wrapping opportunity.
-fn project_halfwidth_sound_marks(text: &str) -> Option<ProjectedText> {
-    if !text.contains(['\u{FF9E}', '\u{FF9F}']) {
+fn project_complex_graphemes(text: &str, mode: AmbiguousWidth) -> Option<ProjectedText<'_>> {
+    let needs_projection = |g: &str| {
+        g.chars().nth(1).is_some() || g.contains(['\u{FF9E}', '\u{FF9F}']) || mode.widens(g)
+    };
+    if !text.graphemes(/*is_extended*/ true).any(needs_projection) {
         return None;
     }
 
+    let mut original = None;
     let mut projected = String::with_capacity(text.len());
     let mut source_boundaries = vec![(0, 0)];
     let mut grapheme_boundaries = vec![0];
     for (source_start, grapheme) in text.grapheme_indices(/*is_extended*/ true) {
-        if grapheme.contains(['\u{FF9E}', '\u{FF9F}']) {
+        if needs_projection(grapheme) {
+            if mode.widens(grapheme) {
+                original = Some(text);
+            }
             let source_end = source_start + grapheme.len();
             let content_start = grapheme
                 .find(|ch: char| !ch.is_whitespace())
@@ -71,7 +79,11 @@ fn project_halfwidth_sound_marks(text: &str) -> Option<ProjectedText> {
                 grapheme_boundaries.push(projected.len());
             }
 
-            let width = display_width(content);
+            let width = mode.measure(content);
+            if width == 0 && !content.is_empty() {
+                projected.push_str(content);
+                source_boundaries.push((projected.len(), source_end));
+            }
             let projected_start = projected.len();
             for _ in 0..width / 2 {
                 if projected.len() > projected_start {
@@ -97,10 +109,46 @@ fn project_halfwidth_sound_marks(text: &str) -> Option<ProjectedText> {
     }
 
     Some(ProjectedText {
+        original,
         text: projected,
         source_boundaries,
         grapheme_boundaries,
     })
+}
+
+impl ProjectedText<'_> {
+    /// A wide placeholder such as 界 would introduce a break inside café. Find word
+    /// and hyphen boundaries on the original line and use placeholders only for fitting.
+    fn split_words<'a>(
+        &'a self,
+        line: &'a str,
+        line_start: usize,
+        opts: &'a Options<'_>,
+    ) -> impl Iterator<Item = Word<'a>> {
+        let mut source = source_offset(&self.source_boundaries, line_start);
+        let original = self.original.map_or(line, |text| {
+            let end = source_offset(&self.source_boundaries, line_start + line.len());
+            &text[source..end]
+        });
+        let words = opts.word_separator.find_words(original);
+        let mut offset = line_start;
+        split_words(words, &opts.word_splitter).map(move |word| {
+            if self.original.is_none() {
+                return word;
+            }
+            source += word.word.len();
+            let index = self
+                .source_boundaries
+                .partition_point(|&(_, byte)| byte <= source);
+            let end = self.source_boundaries[index - 1].0;
+            let mut piece = Word::from(&self.text[offset..end]);
+            piece.whitespace = word.whitespace;
+            piece.penalty = word.penalty;
+            offset = end + word.whitespace.len();
+            source += word.whitespace.len();
+            piece
+        })
+    }
 }
 
 /// Maps a projected byte offset back to the corresponding original-text boundary.
@@ -114,14 +162,22 @@ fn source_offset(boundaries: &[(usize, usize)], projected_offset: usize) -> usiz
 /// Splits oversized projected words without separating placeholders for one source grapheme.
 fn break_projected_words<'a>(
     words: impl Iterator<Item = Word<'a>>,
-    projected: &'a ProjectedText,
+    projected: &'a ProjectedText<'_>,
     line_width: usize,
 ) -> Vec<Word<'a>> {
     let projected_start = projected.text.as_ptr() as usize;
-    let mut pieces = Vec::new();
+    let mut pieces: Vec<Word<'a>> = Vec::new();
 
     for word in words {
-        if display_width(word.word) <= line_width {
+        // textwrap returns leading spaces as a separate empty word. Leave room for
+        // them in the first fragment so indentation doesn't become a blank row.
+        let mut limit = match pieces.as_slice() {
+            [indent] if projected.original.is_some() && indent.word.is_empty() => {
+                line_width.saturating_sub(indent.whitespace.len()).max(1)
+            }
+            _ => line_width,
+        };
+        if display_width(word.word) <= limit {
             pieces.push(word);
             continue;
         }
@@ -146,10 +202,11 @@ fn break_projected_words<'a>(
             }
 
             let atom_width = display_width(&projected.text[atom_start..atom_end]);
-            if piece_width > 0 && piece_width + atom_width > line_width {
+            if piece_width > 0 && piece_width + atom_width > limit {
                 pieces.push(Word::from(&projected.text[piece_start..atom_start]));
                 piece_start = atom_start;
                 piece_width = 0;
+                limit = line_width;
             }
             piece_width += atom_width;
             atom_start = atom_end;
@@ -166,7 +223,7 @@ fn break_projected_words<'a>(
 
 /// Wraps projected text and translates the resulting ranges back to source byte offsets.
 fn wrap_projected_ranges(
-    projected: &ProjectedText,
+    projected: &ProjectedText<'_>,
     opts: &Options<'_>,
     include_trailing_spaces: bool,
 ) -> Vec<Range<usize>> {
@@ -181,8 +238,7 @@ fn wrap_projected_ranges(
     let mut line_start = 0;
 
     for line in projected.text.split(line_ending) {
-        let words = opts.word_separator.find_words(line);
-        let split_words = split_words(words, &opts.word_splitter);
+        let split_words = projected.split_words(line, line_start, opts);
         let mut broken_words = if opts.break_words {
             break_projected_words(split_words, projected, line_widths[1])
         } else {
@@ -228,12 +284,16 @@ fn wrap_projected_ranges(
 /// Returns byte-ranges into `text` for each wrapped line, including
 /// trailing whitespace and a +1 sentinel byte. Used by the textarea
 /// cursor-position logic.
-pub(crate) fn wrap_ranges<'a, O>(text: &str, width_or_options: O) -> Vec<Range<usize>>
+pub(crate) fn wrap_ranges<'a, O>(
+    text: &str,
+    width_or_options: O,
+    mode: AmbiguousWidth,
+) -> Vec<Range<usize>>
 where
     O: Into<Options<'a>>,
 {
     let opts = width_or_options.into();
-    if let Some(projected) = project_halfwidth_sound_marks(text) {
+    if let Some(projected) = project_complex_graphemes(text, mode) {
         return wrap_projected_ranges(&projected, &opts, /*include_trailing_spaces*/ true);
     }
     let mut lines: Vec<Range<usize>> = Vec::new();
@@ -278,8 +338,15 @@ pub(crate) fn wrap_ranges_trim<'a, O>(text: &str, width_or_options: O) -> Vec<Ra
 where
     O: Into<Options<'a>>,
 {
-    let opts = width_or_options.into();
-    if let Some(projected) = project_halfwidth_sound_marks(text) {
+    wrap_ranges_trim_measured(text, width_or_options.into(), AmbiguousWidth::Narrow)
+}
+
+fn wrap_ranges_trim_measured(
+    text: &str,
+    opts: Options<'_>,
+    mode: AmbiguousWidth,
+) -> Vec<Range<usize>> {
+    if let Some(projected) = project_complex_graphemes(text, mode) {
         return wrap_projected_ranges(&projected, &opts, /*include_trailing_spaces*/ false);
     }
     let mut lines: Vec<Range<usize>> = Vec::new();
@@ -701,6 +768,24 @@ pub(crate) fn url_preserving_wrap_options<'a>(opts: RtOptions<'a>) -> RtOptions<
 /// while a genuinely overlong non-URL token can still split if needed.
 #[must_use]
 pub(crate) fn adaptive_wrap_line<'a>(line: &'a Line<'a>, base: RtOptions<'a>) -> Vec<Line<'a>> {
+    adaptive_wrap_line_with_source(line, base)
+        .into_iter()
+        .map(|wrapped| wrapped.line)
+        .collect()
+}
+
+/// A display row and the exact source fragment used to build it.
+pub(crate) struct WrappedLine<'a> {
+    pub(crate) line: Line<'a>,
+    pub(crate) range: Range<usize>,
+    pub(crate) prefix_bytes: usize,
+}
+
+/// Preserve wrapping's source ranges for selection and hyperlink projection.
+pub(crate) fn adaptive_wrap_line_with_source<'a>(
+    line: &'a Line<'a>,
+    base: RtOptions<'a>,
+) -> Vec<WrappedLine<'a>> {
     let (flat, span_bounds) = flatten_line(line);
     let mut saw_url = false;
     let mut saw_non_url = false;
@@ -723,6 +808,26 @@ pub(crate) fn adaptive_wrap_line<'a>(line: &'a Line<'a>, base: RtOptions<'a>) ->
         mixed_url_wrap_line(line, &flat, &span_bounds, base)
     } else {
         word_wrap_flattened_line(line, &flat, &span_bounds, url_preserving_wrap_options(base))
+    }
+}
+
+/// Preserve fitting URL tokens while splitting oversized tokens within the requested width.
+/// Source ranges and hanging indents survive the fallback, without terminal autowrap.
+pub(crate) fn adaptive_wrap_line_to_width<'a>(
+    line: &'a Line<'a>,
+    options: RtOptions<'a>,
+) -> Vec<WrappedLine<'a>> {
+    let wrapped = adaptive_wrap_line_with_source(line, options.clone());
+    if wrapped
+        .iter()
+        .any(|row| options.ambiguous_width.line_width(&row.line) > options.width)
+    {
+        word_wrap_line_with_source(
+            line,
+            url_preserving_wrap_options(options).break_words(/*break_words*/ true),
+        )
+    } else {
+        wrapped
     }
 }
 
@@ -764,6 +869,8 @@ where
 
 #[derive(Debug, Clone)]
 pub struct RtOptions<'a> {
+    /// Native history can opt into the width measured from the console.
+    pub(crate) ambiguous_width: AmbiguousWidth,
     /// The width in columns at which the text will be wrapped.
     pub width: usize,
     /// Line ending used for breaking lines.
@@ -798,6 +905,7 @@ impl From<usize> for RtOptions<'_> {
 impl<'a> RtOptions<'a> {
     pub fn new(width: usize) -> Self {
         RtOptions {
+            ambiguous_width: AmbiguousWidth::Narrow,
             width,
             line_ending: textwrap::LineEnding::LF,
             initial_indent: Line::default(),
@@ -857,6 +965,20 @@ pub(crate) fn word_wrap_line<'a, O>(line: &'a Line<'a>, width_or_options: O) -> 
 where
     O: Into<RtOptions<'a>>,
 {
+    word_wrap_line_with_source(line, width_or_options)
+        .into_iter()
+        .map(|wrapped| wrapped.line)
+        .collect()
+}
+
+/// Standard wrapping with the same source ranges used to slice styled spans.
+pub(crate) fn word_wrap_line_with_source<'a, O>(
+    line: &'a Line<'a>,
+    width_or_options: O,
+) -> Vec<WrappedLine<'a>>
+where
+    O: Into<RtOptions<'a>>,
+{
     let (flat, span_bounds) = flatten_line(line);
     word_wrap_flattened_line(line, &flat, &span_bounds, width_or_options.into())
 }
@@ -866,7 +988,7 @@ fn word_wrap_flattened_line<'a>(
     flat: &str,
     span_bounds: &[(Range<usize>, ratatui::style::Style)],
     rt_opts: RtOptions<'a>,
-) -> Vec<Line<'a>> {
+) -> Vec<WrappedLine<'a>> {
     let opts = Options::new(rt_opts.width)
         .line_ending(rt_opts.line_ending)
         .break_words(rt_opts.break_words)
@@ -874,16 +996,29 @@ fn word_wrap_flattened_line<'a>(
         .word_separator(rt_opts.word_separator)
         .word_splitter(rt_opts.word_splitter);
 
-    let mut out: Vec<Line<'a>> = Vec::new();
+    let mut out: Vec<WrappedLine<'a>> = Vec::new();
 
     // Compute first line range with reduced width due to initial indent.
     let initial_width_available = opts
         .width
-        .saturating_sub(line_width(&rt_opts.initial_indent))
+        .saturating_sub(rt_opts.ambiguous_width.line_width(&rt_opts.initial_indent))
         .max(1);
-    let initial_wrapped = wrap_ranges_trim(flat, opts.clone().width(initial_width_available));
+    let initial_wrapped = wrap_ranges_trim_measured(
+        flat,
+        opts.clone().width(initial_width_available),
+        rt_opts.ambiguous_width,
+    );
     let Some(first_line_range) = initial_wrapped.first() else {
-        return vec![rt_opts.initial_indent.clone()];
+        return vec![WrappedLine {
+            line: rt_opts.initial_indent.clone().style(line.style),
+            range: 0..0,
+            prefix_bytes: rt_opts
+                .initial_indent
+                .spans
+                .iter()
+                .map(|span| span.content.len())
+                .sum(),
+        }];
     };
 
     // Build first wrapped line with initial indent.
@@ -895,39 +1030,86 @@ fn word_wrap_flattened_line<'a>(
             &mut sliced
                 .spans
                 .into_iter()
-                .map(|s| s.patch_style(line.style))
+                .map(|span| Span::styled(span.content, line.style.patch(span.style)))
                 .collect(),
         );
         first_line.spans = spans;
-        out.push(first_line);
+        out.push(WrappedLine {
+            line: first_line,
+            range: first_line_range.clone(),
+            prefix_bytes: rt_opts
+                .initial_indent
+                .spans
+                .iter()
+                .map(|span| span.content.len())
+                .sum(),
+        });
     }
 
-    // Wrap the remainder using subsequent indent width and map back to original indices.
     let base = first_line_range.end;
     let skip_leading_spaces = flat[base..].chars().take_while(|c| *c == ' ').count();
     let base = base + skip_leading_spaces;
     let subsequent_width_available = opts
         .width
-        .saturating_sub(line_width(&rt_opts.subsequent_indent))
+        .saturating_sub(
+            rt_opts
+                .ambiguous_width
+                .line_width(&rt_opts.subsequent_indent),
+        )
         .max(1);
-    let remaining_wrapped = wrap_ranges_trim(&flat[base..], opts.width(subsequent_width_available));
-    for r in &remaining_wrapped {
-        if r.is_empty() {
+    // First-fit decisions do not depend on later rows. Reuse the full first pass when
+    // both indents leave the same width and the remainder starts after a complete word.
+    // Splitting inside a word can change hyphenation when the remainder is tokenized again.
+    // Custom tokenizers can also repartition the remainder, so they retain the second pass.
+    let remaining_wrapped = if initial_width_available == subsequent_width_available
+        && matches!(rt_opts.wrap_algorithm, textwrap::WrapAlgorithm::FirstFit)
+        && matches!(
+            rt_opts.word_separator,
+            WordSeparator::AsciiSpace | WordSeparator::UnicodeBreakProperties
+        )
+        && (skip_leading_spaces > 0 || base == flat.len())
+        // The projected and plain text wrappers interpret control characters differently.
+        && !flat.as_bytes().iter().any(u8::is_ascii_control)
+        && initial_wrapped
+            .get(/*index*/ 1)
+            .map_or(base == flat.len(), |range| range.start == base)
+    {
+        initial_wrapped.into_iter().skip(/*n*/ 1).collect()
+    } else {
+        wrap_ranges_trim_measured(
+            &flat[base..],
+            opts.width(subsequent_width_available),
+            rt_opts.ambiguous_width,
+        )
+        .into_iter()
+        .map(|range| (range.start + base)..(range.end + base))
+        .collect::<Vec<_>>()
+    };
+    for offset_range in remaining_wrapped {
+        if offset_range.is_empty() {
             continue;
         }
         let mut subsequent_line = rt_opts.subsequent_indent.clone().style(line.style);
-        let offset_range = (r.start + base)..(r.end + base);
         let sliced = slice_line_spans(line, span_bounds, &offset_range);
         let mut spans = subsequent_line.spans;
         spans.append(
             &mut sliced
                 .spans
                 .into_iter()
-                .map(|s| s.patch_style(line.style))
+                .map(|span| Span::styled(span.content, line.style.patch(span.style)))
                 .collect(),
         );
         subsequent_line.spans = spans;
-        out.push(subsequent_line);
+        out.push(WrappedLine {
+            line: subsequent_line,
+            range: offset_range,
+            prefix_bytes: rt_opts
+                .subsequent_indent
+                .spans
+                .iter()
+                .map(|span| span.content.len())
+                .sum(),
+        });
     }
 
     out
@@ -940,8 +1122,8 @@ struct MixedUrlWord {
 }
 
 impl MixedUrlWord {
-    fn width(&self, text: &str) -> usize {
-        display_width(&text[self.range.clone()])
+    fn width(&self, text: &str, mode: AmbiguousWidth) -> usize {
+        mode.measure(&text[self.range.clone()])
     }
 }
 
@@ -950,16 +1132,25 @@ fn mixed_url_wrap_line<'a>(
     flat: &str,
     span_bounds: &[(Range<usize>, ratatui::style::Style)],
     rt_opts: RtOptions<'a>,
-) -> Vec<Line<'a>> {
+) -> Vec<WrappedLine<'a>> {
     let initial_width_available = rt_opts
         .width
-        .saturating_sub(line_width(&rt_opts.initial_indent))
+        .saturating_sub(rt_opts.ambiguous_width.line_width(&rt_opts.initial_indent))
         .max(1);
     let subsequent_width_available = rt_opts
         .width
-        .saturating_sub(line_width(&rt_opts.subsequent_indent))
+        .saturating_sub(
+            rt_opts
+                .ambiguous_width
+                .line_width(&rt_opts.subsequent_indent),
+        )
         .max(1);
-    let ranges = mixed_url_wrap_ranges(flat, initial_width_available, subsequent_width_available);
+    let ranges = mixed_url_wrap_ranges(
+        flat,
+        initial_width_available,
+        subsequent_width_available,
+        rt_opts.ambiguous_width,
+    );
 
     let mut out = Vec::new();
     for (idx, range) in ranges.iter().enumerate() {
@@ -969,20 +1160,38 @@ fn mixed_url_wrap_line<'a>(
             rt_opts.subsequent_indent.clone()
         }
         .style(line.style);
+        let prefix_bytes = wrapped_line
+            .spans
+            .iter()
+            .map(|span| span.content.len())
+            .sum();
         let sliced = slice_line_spans(line, span_bounds, range);
         let mut spans = wrapped_line.spans;
         spans.extend(
             sliced
                 .spans
                 .into_iter()
-                .map(|span| span.patch_style(line.style)),
+                .map(|span| Span::styled(span.content, line.style.patch(span.style))),
         );
         wrapped_line.spans = spans;
-        out.push(wrapped_line);
+        out.push(WrappedLine {
+            line: wrapped_line,
+            range: range.clone(),
+            prefix_bytes,
+        });
     }
 
     if out.is_empty() {
-        vec![rt_opts.initial_indent.clone()]
+        vec![WrappedLine {
+            line: rt_opts.initial_indent.clone().style(line.style),
+            range: 0..0,
+            prefix_bytes: rt_opts
+                .initial_indent
+                .spans
+                .iter()
+                .map(|span| span.content.len())
+                .sum(),
+        }]
     } else {
         out
     }
@@ -992,6 +1201,7 @@ fn mixed_url_wrap_ranges(
     text: &str,
     initial_width: usize,
     subsequent_width: usize,
+    mode: AmbiguousWidth,
 ) -> Vec<Range<usize>> {
     let leading_space_width = text.chars().take_while(|ch| *ch == ' ').count();
     let mut words = Vec::new();
@@ -1016,7 +1226,7 @@ fn mixed_url_wrap_ranges(
     let mut line_limit = initial_width.max(1);
 
     for word in words {
-        let mut pending = split_mixed_url_word(text, word, line_limit);
+        let mut pending = split_mixed_url_word(text, word, line_limit, mode);
         let mut pending_idx = 0usize;
 
         while let Some(piece) = pending.get(pending_idx).cloned() {
@@ -1026,9 +1236,10 @@ fn mixed_url_wrap_ranges(
                 0
             };
             let empty_line_piece_limit = line_limit.saturating_sub(empty_line_prefix_width).max(1);
+            let piece_width = piece.width(text, mode);
             let mut indivisible = false;
-            if line_start.is_none() && !piece.is_url && piece.width(text) > empty_line_piece_limit {
-                let split = split_mixed_url_word(text, piece.clone(), empty_line_piece_limit);
+            if line_start.is_none() && !piece.is_url && piece_width > empty_line_piece_limit {
+                let split = split_mixed_url_word(text, piece.clone(), empty_line_piece_limit, mode);
                 if split.len() > 1 {
                     pending.splice(pending_idx..=pending_idx, split);
                     continue;
@@ -1036,7 +1247,6 @@ fn mixed_url_wrap_ranges(
                 indivisible = true;
             }
 
-            let piece_width = piece.width(text);
             let inter_word_space = line_start
                 .map(|_| text[line_end..piece.range.start].len())
                 .unwrap_or(0);
@@ -1087,8 +1297,13 @@ fn mixed_url_wrap_ranges(
     lines
 }
 
-fn split_mixed_url_word(text: &str, word: MixedUrlWord, line_limit: usize) -> Vec<MixedUrlWord> {
-    if word.is_url || word.width(text) <= line_limit {
+fn split_mixed_url_word(
+    text: &str,
+    word: MixedUrlWord,
+    line_limit: usize,
+    mode: AmbiguousWidth,
+) -> Vec<MixedUrlWord> {
+    if word.is_url || word.width(text, mode) <= line_limit {
         return vec![word];
     }
 
@@ -1096,7 +1311,7 @@ fn split_mixed_url_word(text: &str, word: MixedUrlWord, line_limit: usize) -> Ve
     let mut start = word.range.start;
     let mut width = 0usize;
     for (offset, grapheme) in text[word.range.clone()].grapheme_indices(/*is_extended*/ true) {
-        let grapheme_width = display_width(grapheme);
+        let grapheme_width = mode.measure(grapheme);
         if width > 0 && width + grapheme_width > line_limit.max(1) {
             let end = word.range.start + offset;
             pieces.push(MixedUrlWord {
@@ -1229,6 +1444,15 @@ where
     out
 }
 
+/// Separate a synthetic prefix at its source byte boundary without losing span styles.
+pub(crate) fn split_line_at<'a>(line: &'a Line<'a>, prefix: usize) -> (Line<'a>, Line<'a>) {
+    let (flat, spans) = flatten_line(line);
+    (
+        slice_line_spans(line, &spans, &(0..prefix)),
+        slice_line_spans(line, &spans, &(prefix..flat.len())),
+    )
+}
+
 fn slice_line_spans<'a>(
     original: &'a Line<'a>,
     span_bounds: &[(Range<usize>, ratatui::style::Style)],
@@ -1270,6 +1494,10 @@ fn slice_line_spans<'a>(
 }
 
 #[cfg(test)]
+#[path = "wrapping_reuse_tests.rs"]
+mod reuse_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use itertools::Itertools as _;
@@ -1291,6 +1519,28 @@ mod tests {
         let out = word_wrap_line(&line, /*width_or_options*/ 10);
         assert_eq!(out.len(), 1);
         assert_eq!(concat_line(&out[0]), "hello");
+    }
+
+    #[test]
+    fn narrow_wrap_ranges_preserve_compound_graphemes() {
+        assert_eq!(
+            wrap_ranges_trim("👩‍💻e\u{301}x", /*width_or_options*/ 2),
+            vec![0..11, 11..15],
+        );
+        for text in ["\u{301}\u{302}", " \u{301}\u{302}"] {
+            assert_eq!(
+                wrap_ranges_trim(text, /*width_or_options*/ 2),
+                vec![0..text.len()]
+            );
+        }
+        assert_eq!(
+            wrap_ranges(
+                "\u{301}\u{302}",
+                /*width_or_options*/ 2,
+                AmbiguousWidth::Narrow
+            ),
+            vec![0..5],
+        );
     }
 
     #[test]
@@ -1764,7 +2014,7 @@ them."#
                 .initial_indent("- ")
                 .subsequent_indent("- ")
         };
-        let ranges = wrap_ranges(text, opts());
+        let ranges = wrap_ranges(text, opts(), AmbiguousWidth::Narrow);
         assert!(!ranges.is_empty());
 
         let mut rebuilt = String::new();
@@ -1821,7 +2071,7 @@ them."#
 
         for grapheme in ["ｶﾞﾞ", "界ﾞ"] {
             for width in [1, 2] {
-                let ranges = wrap_ranges(grapheme, Options::new(width));
+                let ranges = wrap_ranges(grapheme, Options::new(width), AmbiguousWidth::Narrow);
                 assert_eq!(ranges, std::iter::once(0..grapheme.len() + 1).collect_vec());
             }
         }
@@ -1845,7 +2095,7 @@ them."#
                         prefix.len() + usize::from(line_ending == textwrap::LineEnding::LF);
                     let second_start = prefix.len() + "\r\n".len();
 
-                    let ranges = wrap_ranges(&text, options.clone());
+                    let ranges = wrap_ranges(&text, options.clone(), AmbiguousWidth::Narrow);
                     assert_eq!(ranges, [0..first_end + 1, second_start..text.len() + 1]);
                     for range in &ranges {
                         assert!(text.get(range.start..range.end - 1).is_some());
@@ -1905,6 +2155,7 @@ them."#
             textwrap::Options::new(12)
                 .initial_indent("* ")
                 .subsequent_indent("  "),
+            AmbiguousWidth::Narrow,
         );
         assert!(!ranges.is_empty());
 

@@ -1,5 +1,12 @@
 //! Cross-platform async Unix domain socket helpers.
 
+#[cfg(unix)]
+mod daemon_directory;
+#[cfg(unix)]
+pub use daemon_directory::prepare_shared_daemon_socket_directory;
+#[cfg(unix)]
+pub use daemon_directory::shared_daemon_socket_directory;
+
 use std::io::Result as IoResult;
 use std::path::Path;
 use std::pin::Pin;
@@ -157,7 +164,14 @@ mod platform {
     }
 
     pub(super) async fn connect_stream(socket_path: &Path) -> IoResult<Stream> {
-        UnixStream::connect(socket_path).await
+        match UnixStream::connect(socket_path).await {
+            Err(err) if err.kind() == ErrorKind::InvalidInput => {
+                // The advertised path may exceed sun_path even when its symlink
+                // target is a short socket path. Resolve it before retrying.
+                UnixStream::connect(fs::canonicalize(socket_path).await?).await
+            }
+            result => result,
+        }
     }
 
     pub(super) async fn is_stale_socket_path(socket_path: &Path) -> IoResult<bool> {
@@ -184,6 +198,7 @@ mod platform {
     use std::task::ready;
 
     use async_io::Async;
+    use codex_utils_path::windows_private::prepare_private_directory;
     use tokio::io::AsyncRead;
     use tokio::io::AsyncWrite;
     use tokio::io::ReadBuf;
@@ -203,8 +218,7 @@ mod platform {
 
     pub(super) async fn prepare_private_socket_directory(socket_dir: &Path) -> IoResult<()> {
         let socket_dir = socket_dir.to_path_buf();
-        spawn_blocking_io(move || crate::windows_security::prepare_private_directory(&socket_dir))
-            .await
+        spawn_blocking_io(move || prepare_private_directory(&socket_dir).map(drop)).await
     }
 
     pub(super) struct Listener(Async<WindowsUnixListener>);
@@ -348,9 +362,6 @@ mod platform {
 
 #[cfg(test)]
 mod lib_tests;
-
-#[cfg(windows)]
-mod windows_security;
 
 #[cfg(windows)]
 mod windows_socket_validation;

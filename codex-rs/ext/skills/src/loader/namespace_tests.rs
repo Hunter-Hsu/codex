@@ -1,9 +1,4 @@
-use std::collections::HashSet;
-use std::fs;
-use std::path::Path;
-#[cfg(unix)]
-use std::sync::Arc;
-
+use codex_exec_server::FileSystemEnvironmentAccessor;
 use codex_exec_server::LOCAL_FS;
 #[cfg(unix)]
 use codex_protocol::protocol::SkillScope;
@@ -11,6 +6,9 @@ use codex_protocol::protocol::SkillScope;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use pretty_assertions::assert_eq;
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
 use tempfile::TempDir;
 
 #[cfg(unix)]
@@ -50,7 +48,7 @@ async fn namespaces_for(
     let root = canonical_uri(root);
     namespace_roots.insert(root.clone());
     let resolver = SkillNamespaceResolver::discover(
-        LOCAL_FS.as_ref(),
+        &FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS),
         &root,
         skill_paths,
         plugin_roots,
@@ -62,6 +60,23 @@ async fn namespaces_for(
         .iter()
         .map(|path| resolver.for_skill(&root, path).qualify("skill"))
         .collect()
+}
+
+#[tokio::test]
+async fn uses_manifest_name_from_each_discoverable_path() {
+    for directory in [".codex-plugin", ".claude-plugin", ".cursor-plugin"] {
+        let root = TempDir::new().expect("root temp dir");
+        let manifest_dir = root.path().join(directory);
+        fs::create_dir(&manifest_dir).expect("create manifest directory");
+        fs::write(manifest_dir.join("plugin.json"), r#"{"name":"sample"}"#)
+            .expect("write manifest");
+        let skill = write_skill(root.path(), "skills/search");
+
+        let namespaces =
+            namespaces_for(root.path(), &[skill], HashSet::new(), HashSet::new()).await;
+
+        assert_eq!(namespaces, vec!["sample:skill"], "{directory}");
+    }
 }
 
 #[tokio::test]
@@ -114,6 +129,7 @@ async fn nearest_valid_manifest_overrides_or_falls_back_to_outer_namespace() {
 #[cfg(unix)]
 #[tokio::test]
 async fn symlinked_external_directories_do_not_inherit_plugin_namespace() {
+    let access = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
     let root = TempDir::new().expect("root temp dir");
     let external = TempDir::new().expect("external temp dir");
     let plugin_root = root.path().join("outer");
@@ -127,7 +143,7 @@ async fn symlinked_external_directories_do_not_inherit_plugin_namespace() {
     let snapshot = load_host_skill_root(HostSkillRoot::host(
         AbsolutePathBuf::from_absolute_path(&skills_root).expect("absolute skills root"),
         SkillScope::User,
-        Arc::clone(&LOCAL_FS),
+        &access,
     ))
     .await;
 
@@ -145,6 +161,7 @@ async fn symlinked_external_directories_do_not_inherit_plugin_namespace() {
 #[cfg(unix)]
 #[tokio::test]
 async fn ancestor_symlink_roots_preserve_inherited_plugin_namespace() {
+    let access = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
     let root = TempDir::new().expect("root temp dir");
     let plugin_root = root.path().join("a/b/c/d/e/f/outer");
     let skills_root = plugin_root.join("skills");
@@ -156,7 +173,7 @@ async fn ancestor_symlink_roots_preserve_inherited_plugin_namespace() {
     let snapshot = load_host_skill_root(HostSkillRoot::host(
         AbsolutePathBuf::from_absolute_path(&skills_root).expect("absolute skills root"),
         SkillScope::User,
-        Arc::clone(&LOCAL_FS),
+        &access,
     ))
     .await;
 

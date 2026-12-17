@@ -2,10 +2,17 @@ use super::super::PreviousSectionState;
 use super::super::test_support::render_section_cases;
 use super::*;
 use crate::context::world_state::WorldState;
+use crate::context::world_state::test_support::FragmentSectionTestExt as _;
+use codex_models_manager::model_info::model_info_from_slug;
+use codex_prompts::ResolvedCollaborationModeMessages;
+use codex_prompts::ResolvedMessage;
+use codex_prompts::ResolvedModelMessages;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Settings;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::CollaborationModeMessages;
+use codex_protocol::openai_models::ModelMessages;
+use codex_protocol_test_support::ContentItemTestExt;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -41,31 +48,35 @@ fn instruction_updates_are_applied_once_in_retained_history() {
     for instructions in [Some("old instructions"), Some("new instructions"), None] {
         let mut world_state = WorldState::default();
         world_state.add_section(CollaborationModeState::from_collaboration_mode(
-            &collaboration_mode(ModeKind::Default, instructions),
-            /*catalog_messages*/ None,
+            Some(ModeKind::Default),
+            &settings(instructions),
+            ResolvedModelMessages::bundled().collaboration_modes(),
             /*update_plan_enabled*/ true,
             /*custom_model_catalog*/ false,
         ));
         let expected: ResponseItem = ContextualUserFragment::into(CollaborationModeInstructions {
             instructions: instructions.unwrap_or_default().to_string(),
         });
-        let updates = world_state
-            .render_history_diff(previous.as_ref(), &history)
+        let (snapshot, fragments) =
+            world_state.render_history_fragment_diff(previous.as_ref(), &history);
+        let updates = fragments
             .into_iter()
             .map(ContextualUserFragment::into_boxed_response_item)
             .collect::<Vec<_>>();
         assert_eq!(updates, vec![expected]);
         history.extend(updates);
-        previous = Some(world_state.snapshot());
+        previous = Some(snapshot);
 
         assert!(
             world_state
-                .render_history_diff(previous.as_ref(), &history)
+                .render_history_fragment_diff(previous.as_ref(), &history)
+                .1
                 .is_empty()
         );
         assert_eq!(
             world_state
-                .render_history_diff(previous.as_ref(), &[])
+                .render_history_fragment_diff(previous.as_ref(), &[])
+                .1
                 .len(),
             usize::from(instructions.is_some()),
         );
@@ -74,65 +85,80 @@ fn instruction_updates_are_applied_once_in_retained_history() {
 
 #[test]
 fn catalog_collaboration_messages_select_mode_variant() {
-    let messages = CollaborationModeMessages {
-        default: Some("catalog default instructions".to_string()),
-        plan: Some("catalog plan instructions".to_string()),
-    };
-
-    for (mode, expected) in [
-        (ModeKind::Default, "catalog default instructions"),
-        (ModeKind::Plan, "catalog plan instructions"),
+    let bundled = ResolvedModelMessages::bundled().collaboration_modes();
+    for (default, plan) in [
+        ("catalog default instructions", "catalog plan instructions"),
+        (bundled.default.text(), bundled.plan.text()),
     ] {
-        let state = CollaborationModeState::from_collaboration_mode(
-            &collaboration_mode(mode, Some("legacy instructions")),
-            Some(&messages),
-            /*update_plan_enabled*/ true,
-            /*custom_model_catalog*/ false,
-        );
+        let mut model = model_info_from_slug("test-model");
+        model.model_messages = Some(ModelMessages {
+            collaboration_modes: Some(CollaborationModeMessages {
+                initial: None,
+                default: Some(default.into()),
+                plan: Some(plan.into()),
+            }),
+            ..Default::default()
+        });
+        let messages = ResolvedModelMessages::from_model(&model).collaboration_modes();
 
-        assert_eq!(state.instructions.as_deref(), Some(expected));
+        for (mode, expected) in [(ModeKind::Default, default), (ModeKind::Plan, plan)] {
+            let state = CollaborationModeState::from_collaboration_mode(
+                Some(mode),
+                &settings(Some("legacy instructions")),
+                messages,
+                /*update_plan_enabled*/ true,
+                /*custom_model_catalog*/ false,
+            );
+
+            assert_eq!(state.instructions.as_deref(), Some(expected));
+        }
     }
 }
 
 #[test]
 fn empty_catalog_collaboration_message_suppresses_legacy_instructions() {
-    let messages = CollaborationModeMessages {
-        default: None,
-        plan: Some(String::new()),
+    let messages = ResolvedCollaborationModeMessages {
+        plan: ResolvedMessage::Catalog(""),
+        ..ResolvedModelMessages::bundled().collaboration_modes()
     };
     let state = CollaborationModeState::from_collaboration_mode(
-        &collaboration_mode(ModeKind::Plan, Some("legacy plan instructions")),
-        Some(&messages),
+        Some(ModeKind::Plan),
+        &settings(Some("legacy plan instructions")),
+        messages,
         /*update_plan_enabled*/ true,
         /*custom_model_catalog*/ false,
     );
 
     assert_eq!(
         state
-            .render_diff(PreviousSectionState::Absent)
+            .render_fragment_diff(PreviousSectionState::Absent)
+            .1
             .expect("explicit empty collaboration message")
-            .render(),
+            .render()
+            .expect_text(),
         format!("{COLLABORATION_MODE_OPEN_TAG}{COLLABORATION_MODE_CLOSE_TAG}")
     );
 }
 
 #[test]
 fn missing_catalog_collaboration_message_uses_legacy_instructions() {
-    let messages = CollaborationModeMessages {
-        default: Some("catalog default instructions".to_string()),
-        plan: None,
+    let messages = ResolvedCollaborationModeMessages {
+        default: ResolvedMessage::Catalog("catalog default instructions"),
+        ..ResolvedModelMessages::bundled().collaboration_modes()
     };
-    let state = CollaborationModeState::from_collaboration_mode(
-        &collaboration_mode(ModeKind::Plan, Some("legacy plan instructions")),
-        Some(&messages),
-        /*update_plan_enabled*/ true,
-        /*custom_model_catalog*/ false,
-    );
-
-    assert_eq!(
-        state.instructions.as_deref(),
-        Some("legacy plan instructions")
-    );
+    for instructions in [Some("legacy plan instructions"), Some(""), None] {
+        let state = CollaborationModeState::from_collaboration_mode(
+            Some(ModeKind::Plan),
+            &settings(instructions),
+            messages,
+            /*update_plan_enabled*/ true,
+            /*custom_model_catalog*/ false,
+        );
+        assert_eq!(
+            state.instructions.as_deref(),
+            instructions.filter(|text| !text.is_empty())
+        );
+    }
 }
 
 #[test]
@@ -142,50 +168,57 @@ fn legacy_collaboration_mode_snapshots_refresh_catalog_messages_once() {
             .expect("legacy collaboration mode snapshot");
 
         for instructions in ["catalog instructions", ""] {
-            let messages = CollaborationModeMessages {
-                default: Some(instructions.to_string()),
-                plan: None,
+            let messages = ResolvedCollaborationModeMessages {
+                default: ResolvedMessage::Catalog(instructions),
+                ..ResolvedModelMessages::bundled().collaboration_modes()
             };
             let state = CollaborationModeState::from_collaboration_mode(
-                &collaboration_mode(ModeKind::Default, Some("stale legacy instructions")),
-                Some(&messages),
+                Some(ModeKind::Default),
+                &settings(Some("stale legacy instructions")),
+                messages,
                 /*update_plan_enabled*/ true,
                 /*custom_model_catalog*/ false,
             );
 
             assert_eq!(
                 state
-                    .render_diff(PreviousSectionState::Known(&previous))
+                    .render_fragment_diff(PreviousSectionState::Known(&previous))
+                    .1
                     .expect("legacy snapshot should refresh collaboration instructions")
-                    .render(),
+                    .render()
+                    .expect_text(),
                 format!(
                     "{COLLABORATION_MODE_OPEN_TAG}{instructions}{COLLABORATION_MODE_CLOSE_TAG}"
                 )
             );
             assert!(
                 state
-                    .render_diff(PreviousSectionState::Known(&state.snapshot()))
+                    .render_fragment_diff(PreviousSectionState::Known(
+                        &state
+                            .render_fragment_diff(PreviousSectionState::Absent)
+                            .0
+                            .unwrap()
+                    ))
+                    .1
                     .is_none()
             );
         }
     }
 }
 
-fn collaboration_mode(mode: ModeKind, instructions: Option<&str>) -> CollaborationMode {
-    CollaborationMode {
-        mode,
-        settings: Settings {
-            model: "test-model".to_string(),
-            reasoning_effort: None,
-            developer_instructions: instructions.map(str::to_string),
-        },
+fn settings(instructions: Option<&str>) -> Settings {
+    Settings {
+        model: "test-model".to_string(),
+        reasoning_effort: None,
+        developer_instructions: instructions.map(str::to_string),
     }
 }
 
 fn collaboration_mode_state(mode: ModeKind, instructions: &str) -> CollaborationModeState {
     CollaborationModeState::from_collaboration_mode(
-        &collaboration_mode(mode, Some(instructions)),
-        /*catalog_messages*/ None,
+        Some(mode),
+        &settings(Some(instructions)),
+        ResolvedModelMessages::bundled().collaboration_modes(),
         /*update_plan_enabled*/ true,
         /*custom_model_catalog*/ false,
     )

@@ -6,6 +6,7 @@ use codex_config::McpServerConfig;
 use codex_config::McpServerOAuthConfig;
 use codex_config::McpServerTransportConfig;
 use codex_config::load_global_mcp_servers;
+use codex_config::types::OAuthCredentialsStoreMode;
 use codex_login::default_client::is_first_party_originator;
 use codex_login::default_client::originator;
 use codex_protocol::protocol::AskForApproval;
@@ -51,10 +52,14 @@ pub(crate) async fn maybe_prompt_and_install_mcp_dependencies(
     }
 
     let config = turn_context.config.clone();
-    if mentioned_skills.is_empty()
-        || !config
-            .features
-            .enabled(codex_features::Feature::SkillMcpDependencyInstall)
+    if !config
+        .features
+        .enabled(codex_features::Feature::SkillMcpDependencyInstall)
+        || mentioned_skills
+            .iter()
+            .flat_map(mcp_dependencies)
+            .next()
+            .is_none()
     {
         return;
     }
@@ -106,7 +111,7 @@ async fn admit_mcp_dependencies(
     candidates.retain(|name, config| {
         catalog
             .mcp_server_catalog
-            .server(name)
+            .server_by_name(name)
             .is_some_and(|server| server.config().enabled && server.config() == config)
     });
     candidates
@@ -154,9 +159,21 @@ async fn maybe_install_mcp_dependencies(
         return;
     }
 
-    let (_, runtime_context) = sess.runtime_mcp_config_and_context(config).await;
+    if config.mcp_oauth_credentials_store_mode != OAuthCredentialsStoreMode::Disabled {
+        login_to_mcp_dependencies(sess, config, &added).await;
+    }
+    sess.refresh_mcp_servers_now(added.into_iter().collect(), elicitation_reviewer)
+        .await;
+}
+
+async fn login_to_mcp_dependencies(
+    sess: &Session,
+    config: &crate::config::Config,
+    added: &[(String, McpServerConfig)],
+) {
+    let runtime_context = sess.current_mcp_runtime_context().await;
     for (name, server_config) in added {
-        let http_client = match runtime_context.resolve_http_client(&name, &server_config) {
+        let http_client = match runtime_context.resolve_http_client(name, server_config) {
             Ok(http_client) => http_client,
             Err(err) => {
                 warn!("failed to resolve MCP dependency runtime for {name}: {err}");
@@ -189,8 +206,8 @@ async fn maybe_install_mcp_dependencies(
             server_config.scopes.clone(),
             oauth_config.discovered_scopes.clone(),
         );
-        let oauth_client_id = server_config.oauth_client_id();
-        let oauth_credential_name = server_config.oauth_credential_name(&name);
+        let oauth_client_config = server_config.oauth.as_ref();
+        let oauth_credential_name = server_config.oauth_credential_name(name);
         let callback_port = server_config.oauth_callback_port(config.mcp_oauth_callback_port);
         let first_attempt = perform_oauth_login(
             oauth_credential_name.as_ref(),
@@ -200,7 +217,7 @@ async fn maybe_install_mcp_dependencies(
             oauth_config.http_headers.clone(),
             oauth_config.env_http_headers.clone(),
             &resolved_scopes.scopes,
-            oauth_client_id,
+            oauth_client_config,
             McpOAuthClientRegistration::Auto,
             server_config.oauth_resource.as_deref(),
             callback_port,
@@ -220,7 +237,7 @@ async fn maybe_install_mcp_dependencies(
                     oauth_config.http_headers,
                     oauth_config.env_http_headers,
                     &[],
-                    oauth_client_id,
+                    oauth_client_config,
                     McpOAuthClientRegistration::Auto,
                     server_config.oauth_resource.as_deref(),
                     callback_port,
@@ -237,20 +254,6 @@ async fn maybe_install_mcp_dependencies(
             }
         }
     }
-
-    let mut refresh_config = config.clone();
-    let mut configured_servers = config.mcp_servers.get().clone();
-    for (name, server_config) in &servers {
-        configured_servers
-            .entry(name.clone())
-            .or_insert_with(|| server_config.clone());
-    }
-    if let Err(err) = refresh_config.mcp_servers.set(configured_servers) {
-        warn!("failed to refresh MCP dependencies for mentioned skills: {err}");
-        return;
-    }
-    sess.refresh_mcp_servers_now(turn_context, &refresh_config, elicitation_reviewer)
-        .await;
 }
 
 async fn should_install_mcp_dependencies(
@@ -305,13 +308,9 @@ async fn should_install_mcp_dependencies(
     let response = tokio::select! {
         biased;
         _ = cancellation_token.cancelled() => {
-            let empty = RequestUserInputResponse {
-                answers: HashMap::new(),
-            };
-            sess.notify_user_input_response(sub_id, empty.clone()).await;
-            empty
+            RequestUserInputResponse { answers: HashMap::new() }
         }
-        response = response_fut => response.map(|accepted| accepted.response).unwrap_or_else(|| RequestUserInputResponse {
+        response = response_fut => response.unwrap_or_else(|| RequestUserInputResponse {
             answers: HashMap::new(),
         }),
     };
@@ -412,13 +411,17 @@ fn mcp_dependency_to_server_config(
                 http_headers: None,
                 env_http_headers: None,
                 http_headers_helper: None,
+                http_headers_helper_env_vars: None,
             },
             environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
             enabled: true,
             required: false,
+            startup_readiness: Default::default(),
             supports_parallel_tool_calls: false,
+            tool_input_schema_max_bytes: None,
             omit_tools_from: None,
             disabled_reason: None,
+            upstream_url: None,
             startup_timeout_sec: None,
             tool_timeout_sec: None,
             default_tools_approval_mode: None,
@@ -431,6 +434,7 @@ fn mcp_dependency_to_server_config(
                     client_id: None,
                     callback_url: None,
                     callback_port: Some(callback_port),
+                    ..Default::default()
                 }),
             oauth_resource: None,
             tools: HashMap::new(),
@@ -454,9 +458,12 @@ fn mcp_dependency_to_server_config(
             environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
             enabled: true,
             required: false,
+            startup_readiness: Default::default(),
             supports_parallel_tool_calls: false,
+            tool_input_schema_max_bytes: None,
             omit_tools_from: None,
             disabled_reason: None,
+            upstream_url: None,
             startup_timeout_sec: None,
             tool_timeout_sec: None,
             default_tools_approval_mode: None,
@@ -472,6 +479,14 @@ fn mcp_dependency_to_server_config(
     Err(format!("unsupported transport {transport}"))
 }
 
+fn mcp_dependencies(skill: &SkillMetadata) -> impl Iterator<Item = &SkillToolDependency> {
+    skill
+        .dependencies
+        .iter()
+        .flat_map(|dependencies| &dependencies.tools)
+        .filter(|tool| tool.r#type.eq_ignore_ascii_case("mcp"))
+}
+
 fn collect_missing_mcp_dependencies(
     mentioned_skills: &[SkillMetadata],
     installed: &HashMap<String, McpServerConfig>,
@@ -484,14 +499,7 @@ fn collect_missing_mcp_dependencies(
     let mut seen_canonical_keys = HashSet::new();
 
     for skill in mentioned_skills {
-        let Some(dependencies) = skill.dependencies.as_ref() else {
-            continue;
-        };
-
-        for tool in &dependencies.tools {
-            if !tool.r#type.eq_ignore_ascii_case("mcp") {
-                continue;
-            }
+        for tool in mcp_dependencies(skill) {
             let dependency_key = match canonical_mcp_dependency_key(tool) {
                 Ok(key) => key,
                 Err(err) => {

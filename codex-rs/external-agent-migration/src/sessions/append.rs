@@ -7,6 +7,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ThreadMemoryMode;
+use codex_rollout::RolloutImageMode;
 use codex_rollout::RolloutItem;
 use codex_thread_store::AppendThreadItemsParams;
 use codex_thread_store::ReadThreadParams;
@@ -71,6 +72,7 @@ pub async fn append_existing_session(
     }
     if thread_store
         .resume_thread(ResumeThreadParams {
+            history_revision: None,
             thread_id,
             rollout_path: Some(rollout_path),
             history: None,
@@ -227,27 +229,36 @@ fn source_model_items(items: &[RolloutItem]) -> Option<Vec<SourceModelItem<'_>>>
                     append_start_index: append_start_index.take().unwrap_or(index),
                 });
             }
-            RolloutItem::EventMsg(EventMsg::TurnStarted(_)) => {
+            RolloutItem::EventMsg {
+                event: EventMsg::TurnStarted(_),
+                ..
+            } => {
                 append_start_index = Some(index);
             }
-            RolloutItem::EventMsg(EventMsg::UserMessage(_)) => {
+            RolloutItem::EventMsg {
+                event: EventMsg::UserMessage(_),
+                ..
+            } => {
                 append_start_index.get_or_insert(index);
             }
-            RolloutItem::EventMsg(EventMsg::AgentMessage(event))
-                if event.message != EXTERNAL_SESSION_IMPORTED_MARKER =>
-            {
+            RolloutItem::EventMsg {
+                event: EventMsg::AgentMessage(event),
+                ..
+            } if event.message != EXTERNAL_SESSION_IMPORTED_MARKER => {
                 append_start_index = Some(index);
             }
-            RolloutItem::EventMsg(
-                EventMsg::ContextCompacted(_) | EventMsg::ThreadRolledBack(_),
-            )
+            RolloutItem::EventMsg {
+                event: EventMsg::ContextCompacted(_) | EventMsg::ThreadRolledBack(_),
+                ..
+            }
             | RolloutItem::InterAgentCommunication(_)
             | RolloutItem::Compacted(_)
             | RolloutItem::TurnContext(_)
             | RolloutItem::RetainedContext(_)
+            | RolloutItem::DynamicToolsUpdated { .. }
             | RolloutItem::SecurityRiskScore(_)
             | RolloutItem::WorldState(_) => return None,
-            RolloutItem::EventMsg(_) => {}
+            RolloutItem::EventMsg { .. } => {}
         }
     }
     Some(model_items)
@@ -262,16 +273,18 @@ fn history_model_items(items: &[RolloutItem]) -> Option<Vec<&ResponseItem>> {
             | RolloutItem::TokenUsageRecord(_)
             | RolloutItem::RealtimeItem(_)
             | RolloutItem::RetainedContext(_)
+            | RolloutItem::DynamicToolsUpdated { .. }
             | RolloutItem::SecurityRiskScore(_) => {}
             RolloutItem::ResponseItem(response_item) => model_items.push(&response_item.item),
-            RolloutItem::EventMsg(
-                EventMsg::ContextCompacted(_) | EventMsg::ThreadRolledBack(_),
-            )
+            RolloutItem::EventMsg {
+                event: EventMsg::ContextCompacted(_) | EventMsg::ThreadRolledBack(_),
+                ..
+            }
             | RolloutItem::InterAgentCommunication(_)
             | RolloutItem::Compacted(_)
             | RolloutItem::TurnContext(_)
             | RolloutItem::WorldState(_) => return None,
-            RolloutItem::EventMsg(_) => {}
+            RolloutItem::EventMsg { .. } => {}
         }
     }
     Some(model_items)
@@ -280,7 +293,7 @@ fn history_model_items(items: &[RolloutItem]) -> Option<Vec<&ResponseItem>> {
 fn is_import_marker(item: &RolloutItem) -> bool {
     matches!(
         item,
-        RolloutItem::EventMsg(EventMsg::AgentMessage(event))
+        RolloutItem::EventMsg { event: EventMsg::AgentMessage(event), .. }
             if event.message == EXTERNAL_SESSION_IMPORTED_MARKER
     )
 }
@@ -318,6 +331,7 @@ fn persistence_metadata(
         cwd: Some(meta.cwd.clone()),
         model_provider: meta.model_provider.clone()?,
         memory_mode,
+        rollout_image_mode: RolloutImageMode::Inline,
     })
 }
 

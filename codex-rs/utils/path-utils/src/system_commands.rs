@@ -1,7 +1,8 @@
 //! Installed helper discovery for automatic work before workspace trust.
 //!
 //! Only OS and conventional package-manager locations are trusted, never ambient
-//! PATH or the working directory. Custom installations fall back to no helper.
+//! PATH or the working directory. Nix system profiles must resolve into the
+//! trusted store. Custom installations fall back to no helper.
 //! This assumes the installed software directories themselves are trusted; it
 //! does not defend against an attacker who can modify system installations.
 
@@ -11,12 +12,18 @@ use std::path::PathBuf;
 
 /// Finds an installed helper without consulting PATH, PATHEXT, or the working directory.
 pub fn system_executable(name: &str) -> Option<PathBuf> {
-    executable_in_directories(name, &system_directories())
+    executable_in_directories(name, &system_directories(ExecutableScope::All))
+}
+
+/// Finds a trusted Linux installation without probing WSL's Windows executable directories.
+#[cfg(target_os = "linux")]
+pub fn linux_system_executable(name: &str) -> Option<PathBuf> {
+    executable_in_directories(name, &system_directories(ExecutableScope::Linux))
 }
 
 /// Child-process PATH for automatic helpers, not for user-requested tools.
 pub fn system_path() -> std::io::Result<OsString> {
-    let directories = system_directories();
+    let directories = system_directories(ExecutableScope::All);
     if directories.is_empty() {
         return Err(std::io::Error::other("no trusted executable directories"));
     }
@@ -71,12 +78,22 @@ fn installation_roots() -> Vec<PathBuf> {
     .collect()
 }
 
-fn system_directories() -> Vec<PathBuf> {
+enum ExecutableScope {
+    All,
+    #[cfg(target_os = "linux")]
+    Linux,
+}
+
+fn system_directories(scope: ExecutableScope) -> Vec<PathBuf> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = scope;
     #[cfg(unix)]
     let directories = [
         "/opt/homebrew/bin",
         "/usr/local/bin",
         "/opt/local/bin",
+        "/run/current-system/sw/bin",
+        "/nix/var/nix/profiles/default/bin",
         "/Library/Developer/CommandLineTools/usr/bin",
         "/Applications/Xcode.app/Contents/Developer/usr/bin",
         "/usr/bin",
@@ -87,8 +104,15 @@ fn system_directories() -> Vec<PathBuf> {
     .into_iter()
     .map(PathBuf::from);
     #[cfg(target_os = "linux")]
-    let directories =
-        directories.chain(crate::is_wsl().then(|| PathBuf::from("/mnt/c/Windows/System32")));
+    let directories = directories.chain(
+        (matches!(scope, ExecutableScope::All) && crate::is_wsl())
+            .then_some([
+                PathBuf::from("/mnt/c/Windows/System32"),
+                PathBuf::from("/mnt/c/Windows/System32/WindowsPowerShell/v1.0"),
+            ])
+            .into_iter()
+            .flatten(),
+    );
     #[cfg(windows)]
     let directories = installation_roots().into_iter().flat_map(|root| {
         vec![
@@ -128,7 +152,7 @@ fn installation_roots() -> Vec<PathBuf> {
             SHGetKnownFolderPath(
                 id,
                 KF_FLAG_DEFAULT_PATH as u32,
-                /*htoken*/ 0,
+                std::ptr::null_mut(),
                 &mut path,
             )
         };

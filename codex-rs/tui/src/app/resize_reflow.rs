@@ -13,6 +13,9 @@
 //! The row cap is enforced while rendering from `HistoryCell` source, not after writing to the
 //! terminal. Initial resume replay uses the same display-line buffering contract so large sessions
 //! do not write more retained rows than resize replay would later be willing to rebuild.
+//!
+//! Owned-screen sessions lay out their retained transcript during drawing. Their entry points drop
+//! queued scrollback work and request a frame instead of clearing or replaying terminal history.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -25,6 +28,7 @@ use ratatui::text::Line;
 
 use super::App;
 use super::InitialHistoryReplayBuffer;
+use crate::bottom_pane::RestrictedInputMode;
 use crate::history_cell;
 use crate::history_cell::HistoryCell;
 use crate::insert_history::HistoryLineWrapPolicy;
@@ -81,16 +85,23 @@ impl App {
     pub(super) fn reset_history_emission_state(&mut self) {
         self.has_emitted_history_lines = false;
         self.deferred_history_lines.clear();
-        self.last_rendered_history_tail = None;
     }
+}
 
-    fn display_lines_for_history_insert(
+impl super::ThreadView {
+    pub(super) fn display_lines_for_history_insert(
         &mut self,
         cell: &dyn HistoryCell,
         width: u16,
     ) -> Vec<HyperlinkLine> {
-        let mut display =
-            cell.display_hyperlink_lines_for_mode(width, self.chat_widget.history_render_mode());
+        if cell.as_any().is::<history_cell::AgentMessageCell>() {
+            if !cell.is_stream_continuation() {
+                self.native_history.streamed_width = Some(width);
+            } else if self.native_history.streamed_width != Some(width) {
+                self.native_history.streamed_width = None;
+            }
+        }
+        let mut display = cell.scrollback_lines(width, self.chat_widget.history_render_mode());
         if !display.is_empty() && !cell.is_stream_continuation() {
             if self.has_emitted_history_lines {
                 display.insert(/*index*/ 0, HyperlinkLine::new(Line::from("")));
@@ -100,15 +111,30 @@ impl App {
         }
         display
     }
+}
 
+impl App {
     pub(super) fn insert_history_cell_lines(
         &mut self,
         tui: &mut tui::Tui,
         cell: &dyn HistoryCell,
         width: u16,
     ) {
+        if tui.is_owned_screen() {
+            tui.frame_requester().schedule_frame();
+            return;
+        }
         let display = self.display_lines_for_history_insert(cell, width);
+        self.insert_rendered_history_lines(tui, display);
+    }
+
+    pub(super) fn insert_rendered_history_lines(
+        &mut self,
+        tui: &mut tui::Tui,
+        display: Vec<HyperlinkLine>,
+    ) {
         if display.is_empty() {
+            tui.frame_requester().schedule_frame();
             return;
         }
         if self.overlay.is_some() {
@@ -157,6 +183,11 @@ impl App {
         let Some(buffer) = self.initial_history_replay_buffer.take() else {
             return;
         };
+        if tui.is_owned_screen() {
+            self.discard_scrollback_render_work(tui);
+            tui.frame_requester().schedule_frame();
+            return;
+        }
 
         if buffer.render_from_transcript_tail || self.overlay.is_some() {
             // Reflow clears any pre-replay or partially emitted history and applies the reserved
@@ -180,11 +211,6 @@ impl App {
             retained_lines,
             self.history_line_wrap_policy(),
         );
-        if self.pending_thread_usage_history_refresh
-            && let Err(err) = self.refresh_thread_usage_history_tail(tui)
-        {
-            tracing::warn!(error = %err, "failed to refresh thread usage after initial replay");
-        }
         self.request_scrollback_history_top_up(retained_rows);
     }
 
@@ -194,6 +220,10 @@ impl App {
         cell: &dyn HistoryCell,
         width: u16,
     ) {
+        if tui.is_owned_screen() {
+            tui.frame_requester().schedule_frame();
+            return;
+        }
         if self
             .initial_history_replay_buffer
             .as_ref()
@@ -205,10 +235,11 @@ impl App {
         let display = self.display_lines_for_history_insert(cell, width);
 
         if display.is_empty() {
+            tui.frame_requester().schedule_frame();
             return;
         }
 
-        let max_rows = crate::resize_reflow_cap::resize_reflow_max_rows(
+        let max_rows = crate::terminal_capabilities::resize_reflow_max_rows(
             self.local_settings.terminal_resize_reflow(),
         );
         if let Some(buffer) = &mut self.initial_history_replay_buffer {
@@ -228,6 +259,8 @@ impl App {
     pub(crate) fn history_line_wrap_policy(&self) -> HistoryLineWrapPolicy {
         if self.chat_widget.raw_output_mode() {
             HistoryLineWrapPolicy::Terminal
+        } else if let Some(max_width) = self.local_settings.tui.max_conversation_width {
+            HistoryLineWrapPolicy::PreWrapAtWidth(max_width)
         } else {
             HistoryLineWrapPolicy::PreWrap
         }
@@ -255,15 +288,19 @@ impl App {
     }
 
     fn resize_reflow_max_rows(&self) -> Option<usize> {
-        crate::resize_reflow_cap::resize_reflow_max_rows(
+        crate::terminal_capabilities::resize_reflow_max_rows(
             self.local_settings.terminal_resize_reflow(),
         )
     }
 
     pub(super) fn update_visible_history_rows(&mut self, screen_size: Size) {
-        let width = screen_size.width.max(/*other*/ 1);
+        let viewport_width = screen_size.width.max(1);
         let viewport_height = self
-            .with_chat_widget_frame(width, |desired_height, _| desired_height)
+            .with_chat_widget_frame(
+                viewport_width,
+                self.inline_backdrop_width(viewport_width),
+                |desired_height, _, _| desired_height,
+            )
             .min(screen_size.height);
         self.transcript_reflow.set_visible_history_rows(
             screen_size
@@ -271,20 +308,6 @@ impl App {
                 .saturating_sub(viewport_height)
                 .max(/*other*/ 1),
         );
-    }
-
-    fn clear_terminal_for_resize_replay(&mut self, tui: &mut tui::Tui) -> Result<()> {
-        if tui.is_alt_screen_active() {
-            tui.terminal.clear_visible_screen()?;
-        } else {
-            tui.terminal.clear_scrollback_and_visible_screen_ansi()?;
-        }
-        let mut area = tui.terminal.viewport_area;
-        if area.y > 0 {
-            area.y = 0;
-            tui.terminal.set_viewport_area(area);
-        }
-        Ok(())
     }
 
     /// Finish stream consolidation by repairing any resize work that happened during streaming.
@@ -295,6 +318,11 @@ impl App {
     /// source-backed reflow so terminal scrollback reflects the finalized cell instead of the
     /// transient stream rows.
     pub(super) fn maybe_finish_stream_reflow(&mut self, tui: &mut tui::Tui) -> Result<()> {
+        if tui.is_owned_screen() {
+            self.discard_scrollback_render_work(tui);
+            tui.frame_requester().schedule_frame();
+            return Ok(());
+        }
         if self.transcript_reflow.take_stream_finish_reflow_needed() {
             self.schedule_immediate_resize_reflow(tui);
             let screen_size = tui.terminal.last_known_screen_size;
@@ -306,7 +334,11 @@ impl App {
     }
 
     pub(super) fn schedule_immediate_resize_reflow(&mut self, tui: &mut tui::Tui) {
-        self.transcript_reflow.schedule_immediate();
+        if tui.is_owned_screen() {
+            self.discard_scrollback_render_work(tui);
+        } else {
+            self.transcript_reflow.schedule_immediate();
+        }
         tui.frame_requester().schedule_frame();
     }
 
@@ -316,6 +348,11 @@ impl App {
     /// replaced as one styled source-backed cell. If this reflow is skipped after a stream-time
     /// resize, the visible scrollback can keep the pre-consolidation wrapping.
     pub(super) fn finish_required_stream_reflow(&mut self, tui: &mut tui::Tui) -> Result<()> {
+        if tui.is_owned_screen() {
+            self.discard_scrollback_render_work(tui);
+            tui.frame_requester().schedule_frame();
+            return Ok(());
+        }
         // Capped initial replay normally buffers per-cell display rows. A live stream tail is
         // consolidated directly into `transcript_cells`, so any retained rows no longer describe
         // the canonical transcript. Let the replay-end event render the capped transcript tail
@@ -397,12 +434,41 @@ impl App {
         tui: &mut tui::Tui,
         size: ratatui::layout::Size,
     ) -> Result<()> {
+        let input_mode = if self.reconnect.offline {
+            Some(RestrictedInputMode::Disconnected)
+        } else if self
+            .current_displayed_thread_id()
+            .is_some_and(|id| self.thread_unavailable(id))
+        {
+            Some(RestrictedInputMode::UnavailableThread)
+        } else {
+            None
+        };
+        self.chat_widget
+            .set_composer_restricted_input_mode(input_mode);
+        self.flush_native_history(tui);
+        if tui.is_owned_screen() {
+            self.transcript_reflow.note_width(size.width);
+            if size != tui.terminal.last_known_screen_size {
+                self.refresh_status_line();
+            }
+            self.discard_scrollback_render_work(tui);
+            return Ok(());
+        }
         let should_rebuild_transcript = self.handle_draw_size_change(
             size,
             tui.terminal.last_known_screen_size,
             &tui.frame_requester(),
         );
-        if should_rebuild_transcript {
+        if should_rebuild_transcript
+            && (tui.has_deferred_replay_clear() || tui.has_pending_finalized_stream())
+        {
+            // A finalized tail can be waiting for its first paint as an insert or a replay.
+            // Rebuild it at the new width now so it stays visible through the resize.
+            if !self.transcript_cells.is_empty() {
+                self.transcript_reflow.schedule_immediate();
+            }
+        } else if should_rebuild_transcript {
             // Resize-sensitive history inserts queued before this frame may be wrapped for the old
             // viewport or targeted at rows no longer visible. Drop them and let resize reflow
             // rebuild from transcript cells.
@@ -423,7 +489,17 @@ impl App {
         tui: &mut tui::Tui,
         screen_size: ratatui::layout::Size,
     ) -> Result<()> {
-        let Some(deadline) = self.transcript_reflow.pending_until() else {
+        if tui.is_owned_screen() {
+            self.discard_scrollback_render_work(tui);
+            return Ok(());
+        }
+        let Some(deadline) = self
+            .transcript_reflow
+            .pending_until()
+            .into_iter()
+            .chain(self.transcript_reflow.refill_deadline)
+            .min()
+        else {
             return Ok(());
         };
         let now = Instant::now();
@@ -466,6 +542,12 @@ impl App {
         tui: &mut tui::Tui,
         terminal_width: TerminalWidth,
     ) -> Result<TerminalWidth> {
+        if tui.is_owned_screen() {
+            self.discard_scrollback_render_work(tui);
+            tui.frame_requester().schedule_frame();
+            return Ok(terminal_width);
+        }
+        let flushing_refill = self.transcript_reflow.refill_deadline.take().is_some();
         let width = self.chat_widget.history_wrap_width(terminal_width.0);
         if self.transcript_cells.is_empty() {
             // Drop any queued pre-resize/pre-consolidation inserts before rebuilding from cells.
@@ -474,41 +556,17 @@ impl App {
             return Ok(terminal_width);
         }
 
+        self.native_history.replayed();
         let reflow_result = self.render_transcript_lines_for_reflow(width);
         let reflowed_lines = reflow_result.lines;
         let reflowed_rows = reflowed_lines.len();
 
-        // Drop any queued pre-resize/pre-consolidation inserts before rebuilding from cells.
-        tui.clear_pending_history_lines();
-        self.clear_terminal_for_resize_replay(tui)?;
-
         self.deferred_history_lines.clear();
-        if !reflowed_lines.is_empty() {
-            tui.insert_history_hyperlink_lines_with_wrap_policy(
-                reflowed_lines,
-                self.history_line_wrap_policy(),
-            );
+        tui.queue_history_replay(reflowed_lines, self.history_line_wrap_policy());
+        // When flushing a partial refill, the next request is in flight or just failed.
+        if !flushing_refill {
+            self.request_scrollback_history_top_up(reflowed_rows);
         }
-        self.last_rendered_history_tail =
-            self.transcript_cells
-                .last()
-                .map(|cell| super::history_ui::RenderedHistoryTail {
-                    cell: Arc::downgrade(cell),
-                    lines: cell.display_hyperlink_lines_for_mode(
-                        width,
-                        self.chat_widget.history_render_mode(),
-                    ),
-                });
-        if let Some(status_history) = self.last_thread_usage_status_cell.as_mut()
-            && let Some(cell) = status_history.cell.upgrade()
-        {
-            status_history.lines = cell
-                .display_hyperlink_lines_for_mode(width, self.chat_widget.history_render_mode());
-        }
-        if self.pending_thread_usage_history_refresh {
-            self.refresh_thread_usage_history_tail(tui)?;
-        }
-        self.request_scrollback_history_top_up(reflowed_rows);
 
         Ok(terminal_width)
     }
@@ -520,6 +578,10 @@ impl App {
             && self
                 .resize_reflow_max_rows()
                 .is_some_and(|max_rows| rendered_rows < max_rows)
+            && !self
+                .transcript_cells
+                .iter()
+                .any(|cell| cell.as_any().is::<history_cell::ClearScreenHeader>())
     }
 
     fn request_scrollback_history_top_up(&self, rendered_rows: usize) {
@@ -547,6 +609,13 @@ impl App {
         tui: &mut tui::Tui,
         terminal_width: TerminalWidth,
     ) -> Result<()> {
+        if tui.is_owned_screen() {
+            self.discard_scrollback_render_work(tui);
+            tui.frame_requester().schedule_frame();
+            return Ok(());
+        }
+        self.native_history.replayed();
+        self.transcript_reflow.refill_deadline = None;
         let width = self.chat_widget.history_wrap_width(terminal_width.0);
         let reflowed_lines = if self.transcript_cells.is_empty() {
             self.reset_history_emission_state();
@@ -555,18 +624,18 @@ impl App {
             self.render_transcript_lines_for_reflow(width).lines
         };
 
-        tui.clear_pending_history_lines();
-        self.clear_terminal_for_resize_replay(tui)?;
-
         self.deferred_history_lines.clear();
-        if !reflowed_lines.is_empty() {
-            tui.insert_history_hyperlink_lines_with_wrap_policy(
-                reflowed_lines,
-                self.history_line_wrap_policy(),
-            );
-        }
+        tui.queue_history_replay(reflowed_lines, self.history_line_wrap_policy());
 
         Ok(())
+    }
+
+    /// Discard terminal render products while preserving the canonical cells and view position.
+    fn discard_scrollback_render_work(&mut self, tui: &mut tui::Tui) {
+        self.transcript_reflow.clear_pending_reflow();
+        self.transcript_reflow.clear_stream_flags();
+        self.reset_history_emission_state();
+        tui.clear_pending_history_lines();
     }
 
     /// Render transcript cells for the current resize rebuild.
@@ -580,20 +649,25 @@ impl App {
         let row_cap = self.resize_reflow_max_rows();
         let mut cell_displays = VecDeque::new();
         let mut rendered_rows = 0usize;
-        let mut start = self.transcript_cells.len();
+        let mut start = self
+            .native_history
+            .replayable_cells(&self.transcript_cells)
+            .len();
         let mut history_was_truncated = false;
 
         while start > 0 {
             start -= 1;
             let cell = self.transcript_cells[start].clone();
-            let lines = cell
-                .display_hyperlink_lines_for_mode(width, self.chat_widget.history_render_mode());
+            let lines = cell.scrollback_lines(width, self.chat_widget.history_render_mode());
             rendered_rows += lines.len();
             cell_displays.push_front(ReflowCellDisplay {
                 lines,
                 is_stream_continuation: cell.is_stream_continuation(),
             });
 
+            if cell.as_any().is::<history_cell::ClearScreenHeader>() {
+                break;
+            }
             if row_cap.is_some_and(|max_rows| rendered_rows > max_rows) {
                 history_was_truncated = true;
                 break;
@@ -608,10 +682,7 @@ impl App {
             start -= 1;
             let cell = self.transcript_cells[start].clone();
             cell_displays.push_front(ReflowCellDisplay {
-                lines: cell.display_hyperlink_lines_for_mode(
-                    width,
-                    self.chat_widget.history_render_mode(),
-                ),
+                lines: cell.scrollback_lines(width, self.chat_widget.history_render_mode()),
                 is_stream_continuation: cell.is_stream_continuation(),
             });
         }
@@ -652,6 +723,10 @@ impl App {
         if lines.is_empty() || (!history_was_truncated && !self.scrollback_has_older_history) {
             return;
         }
+        self.prepend_transcript_hint(lines, width);
+    }
+
+    pub(super) fn prepend_transcript_hint(&self, lines: &mut Vec<HyperlinkLine>, width: u16) {
         let Some(binding) = crate::keymap::primary_binding(&self.keymap.app.open_transcript) else {
             return;
         };

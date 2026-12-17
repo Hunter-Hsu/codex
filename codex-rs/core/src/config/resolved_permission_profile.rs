@@ -3,11 +3,13 @@ use codex_config::ConstraintResult;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::PermissionProfileSnapshot;
-use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_protocol::models::ProfileWorkspaceRoot;
+use codex_utils_path_uri::PathUri;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PermissionProfileState {
     permission_profile: Constrained<PermissionProfileSnapshot>,
+    constrained_profile: Option<ActivePermissionProfile>,
 }
 
 impl PermissionProfileState {
@@ -22,15 +24,25 @@ impl PermissionProfileState {
     pub(crate) fn from_constrained_active_profile(
         constrained_permission_profile: Constrained<PermissionProfile>,
         active_permission_profile: Option<ActivePermissionProfile>,
-        profile_workspace_roots: Vec<AbsolutePathBuf>,
+        profile_workspace_roots: Vec<PathUri>,
+        permission_profile_was_constrained: bool,
     ) -> ConstraintResult<Self> {
+        if permission_profile_was_constrained {
+            // Keep the selection for revalidation without advertising it as active.
+            let mut state = Self::from_constrained_legacy(constrained_permission_profile)?;
+            state.constrained_profile = active_permission_profile;
+            return Ok(state);
+        }
         let permission_profile = constrained_permission_profile.get().clone();
         let snapshot = match active_permission_profile {
             Some(active_permission_profile) => {
                 PermissionProfileSnapshot::active_with_profile_workspace_roots(
                     permission_profile,
                     active_permission_profile,
-                    profile_workspace_roots,
+                    profile_workspace_roots
+                        .into_iter()
+                        .map(ProfileWorkspaceRoot::from)
+                        .collect(),
                 )
             }
             None => PermissionProfileSnapshot::legacy(permission_profile),
@@ -45,7 +57,10 @@ impl PermissionProfileState {
         let permission_profile = Constrained::new(permission_profile, move |candidate| {
             constrained_permission_profile.can_set(candidate.permission_profile())
         })?;
-        Ok(Self { permission_profile })
+        Ok(Self {
+            permission_profile,
+            constrained_profile: None,
+        })
     }
 
     pub(crate) fn permission_profile(&self) -> &PermissionProfile {
@@ -60,7 +75,11 @@ impl PermissionProfileState {
         self.permission_profile.get().active_permission_profile()
     }
 
-    pub(crate) fn profile_workspace_roots(&self) -> &[AbsolutePathBuf] {
+    pub(crate) fn constrained_profile(&self) -> Option<&ActivePermissionProfile> {
+        self.constrained_profile.as_ref()
+    }
+
+    pub(crate) fn profile_workspace_roots(&self) -> &[ProfileWorkspaceRoot] {
         self.permission_profile.get().profile_workspace_roots()
     }
 
@@ -76,14 +95,15 @@ impl PermissionProfileState {
         &mut self,
         permission_profile: PermissionProfile,
     ) -> ConstraintResult<()> {
-        self.permission_profile
-            .set(PermissionProfileSnapshot::legacy(permission_profile))
+        self.set_permission_profile_snapshot(PermissionProfileSnapshot::legacy(permission_profile))
     }
 
     pub(crate) fn set_permission_profile_snapshot(
         &mut self,
         snapshot: PermissionProfileSnapshot,
     ) -> ConstraintResult<()> {
-        self.permission_profile.set(snapshot)
+        self.permission_profile.set(snapshot)?;
+        self.constrained_profile = None;
+        Ok(())
     }
 }

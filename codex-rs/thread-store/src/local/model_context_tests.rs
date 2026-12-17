@@ -2,20 +2,22 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary;
+use codex_protocol::items::FunctionCallOutputItem;
+use codex_protocol::items::FunctionCallOutputKind;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
-use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HistoryPosition;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::MultiAgentVersion;
-use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnContextItem;
@@ -30,34 +32,99 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use super::*;
+use crate::ForkBoundary;
+use crate::PrepareForkParams;
 use crate::ThreadStore;
 use crate::local::test_support::test_config;
 use crate::local::test_support::write_session_file_with_history_mode;
 
 #[tokio::test]
-async fn loads_latest_checkpoint_with_required_turn_metadata() {
+async fn model_context_revision_invalidates_after_append_or_removal() {
+    let home = TempDir::new().expect("temp dir");
+    let uuid = Uuid::from_u128(/*v*/ 1009);
+    let thread_id = ThreadId::from_string(&uuid.to_string()).expect("thread id");
+    let path = write_paginated_rollout(
+        home.path(),
+        "2025-01-03T13-00-08",
+        uuid,
+        [user_message("saved message")],
+    );
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let params = LoadThreadHistoryParams {
+        thread_id,
+        include_archived: false,
+    };
+    let context = store
+        .load_latest_model_context(params.clone())
+        .await
+        .expect("load model context");
+    let revision = context.revision.expect("stable history revision");
+    assert!(
+        store
+            .is_model_context_current(params.clone(), revision.clone())
+            .await
+            .expect("validate unchanged context")
+    );
+
+    let new_item = user_message("message appended during configuration loading");
+    append_items(&path, [new_item.clone()]);
+    assert!(
+        !store
+            .is_model_context_current(params.clone(), revision.clone())
+            .await
+            .expect("invalidate stale context")
+    );
+    let updated = store
+        .load_latest_model_context(params.clone())
+        .await
+        .expect("load updated model context");
+    let mut expected = context.items;
+    expected.push(new_item);
+    assert_eq!(
+        serde_json::to_value(updated.items).expect("serialize updated context"),
+        serde_json::to_value(expected).expect("serialize expected context")
+    );
+
+    std::fs::remove_file(path).expect("remove rollout");
+    assert!(
+        !store
+            .is_model_context_current(params, revision)
+            .await
+            .expect("invalidate removed context")
+    );
+}
+
+#[tokio::test]
+async fn stops_at_newest_usable_compaction_and_keeps_companions() {
     let home = TempDir::new().expect("temp dir");
     let uuid = Uuid::from_u128(/*v*/ 1001);
-    let thread_id = codex_protocol::ThreadId::from_string(&uuid.to_string()).expect("thread id");
-    write_paginated_rollout(
+    let thread_id = ThreadId::from_string(&uuid.to_string()).expect("thread id");
+    let world_state = RolloutItem::WorldState(WorldStateItem::full(Default::default()));
+    let turn_context = turn_context(home.path(), "companion");
+    let checkpoint: RolloutItem = serde_json::from_value(serde_json::json!({
+        "type": "compacted", "payload": {
+            "message": "latest compaction", "replacement_history": [], "window_number": 2,
+            "window_id": {"salt": "window", "ordinal": 2, "value": 6},
+            "resume_metadata": {"next_item_ordinal": 24}
+        }
+    }))
+    .expect("seeded checkpoint");
+    let path = write_paginated_rollout(
         home.path(),
         "2025-01-03T13-00-00",
         uuid,
         [
-            turn_started("turn-1"),
-            user_message("older turn"),
-            completed_user_message("turn-1", "older turn"),
-            turn_context(home.path(), "turn-1"),
-            compacted("older checkpoint", Some(Vec::new())),
-            turn_complete("turn-1"),
-            turn_started("turn-2"),
-            user_message("latest turn"),
-            completed_user_message("turn-2", "latest turn"),
-            turn_context(home.path(), "turn-2"),
-            compacted("latest checkpoint", Some(Vec::new())),
-            turn_complete("turn-2"),
+            user_message("older history"),
+            compacted("older compaction", Some(Vec::new())),
+            user_message("superseded suffix"),
+            checkpoint.clone(),
+            world_state.clone(),
+            turn_context.clone(),
         ],
     );
+    let session_meta = codex_rollout::read_session_meta_line(path.as_path())
+        .await
+        .expect("read session metadata");
     let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
 
     let context = store
@@ -68,19 +135,16 @@ async fn loads_latest_checkpoint_with_required_turn_metadata() {
         .await
         .expect("load model context");
 
-    assert!(matches!(
-        context.items.first(),
-        Some(RolloutItem::SessionMeta(_))
-    ));
-    assert!(context.items.iter().any(|item| {
-        matches!(item, RolloutItem::Compacted(compacted) if compacted.message == "latest checkpoint")
-    }));
-    assert!(!context.items.iter().any(|item| {
-        matches!(item, RolloutItem::Compacted(compacted) if compacted.message == "older checkpoint")
-    }));
-    assert!(context.items.iter().any(|item| {
-        matches!(item, RolloutItem::TurnContext(context) if context.turn_id.as_deref() == Some("turn-2"))
-    }));
+    assert_eq!(
+        serde_json::to_value(context.items).expect("serialize context"),
+        serde_json::to_value(vec![
+            RolloutItem::SessionMeta(Box::new(session_meta)),
+            checkpoint,
+            world_state,
+            turn_context,
+        ])
+        .expect("serialize expected context")
+    );
 }
 
 #[tokio::test]
@@ -104,10 +168,10 @@ async fn loads_recent_context_after_many_empty_wake_turns() {
     for index in 0..32 {
         let turn_id = format!("wake-{index}");
         let mut items = vec![turn_started(&turn_id)];
-        if index % 8 == 0 {
-            expected_suffix.clear();
+        let starts_new_window = index % 8 == 0;
+        if starts_new_window {
             items.extend([
-                compacted(&format!("checkpoint-{index}"), Some(Vec::new())),
+                compacted(&format!("compaction-{index}"), Some(Vec::new())),
                 RolloutItem::WorldState(WorldStateItem::full(Default::default())),
             ]);
         }
@@ -117,7 +181,11 @@ async fn loads_recent_context_after_many_empty_wake_turns() {
             turn_complete(&turn_id),
         ]);
         append_items(&path, items.clone());
-        expected_suffix.extend(items);
+        if starts_new_window {
+            expected_suffix = items.into_iter().skip(1).collect();
+        } else {
+            expected_suffix.extend(items);
+        }
     }
     let session_meta = codex_rollout::read_session_meta_line(&path)
         .await
@@ -130,7 +198,7 @@ async fn loads_recent_context_after_many_empty_wake_turns() {
         })
         .await
         .expect("load model context");
-    expected_suffix.insert(0, RolloutItem::SessionMeta(session_meta));
+    expected_suffix.insert(0, RolloutItem::SessionMeta(Box::new(session_meta)));
 
     assert_eq!(
         serde_json::to_value(context.items).expect("serialize context"),
@@ -139,94 +207,183 @@ async fn loads_recent_context_after_many_empty_wake_turns() {
 }
 
 #[tokio::test]
-async fn empty_wake_requires_surviving_full_world_state_and_matching_context() {
-    enum MissingBaseline {
-        SnapshotBeforeCompaction,
-        PatchOnly,
-        MissingContext,
-        IncompatibleContext,
-    }
-    for baseline in [
-        MissingBaseline::SnapshotBeforeCompaction,
-        MissingBaseline::PatchOnly,
-        MissingBaseline::MissingContext,
-        MissingBaseline::IncompatibleContext,
-    ] {
-        let home = TempDir::new().expect("temp dir");
-        let path = write_paginated_rollout(
-            home.path(),
-            "2025-01-03T13-00-08",
-            Uuid::from_u128(/*v*/ 1009),
-            [
-                turn_started("user-turn"),
-                completed_user_message("user-turn", "keep working"),
-                turn_context(home.path(), "user-turn"),
-                turn_complete("user-turn"),
-                turn_started("wake"),
-            ],
-        );
-        let full = RolloutItem::WorldState(WorldStateItem::full(Default::default()));
-        let checkpoint = compacted("checkpoint", Some(Vec::new()));
-        let context = turn_context(home.path(), "wake");
-        let items = match baseline {
-            MissingBaseline::SnapshotBeforeCompaction => vec![full, checkpoint, context],
-            MissingBaseline::PatchOnly => vec![
-                checkpoint,
-                RolloutItem::WorldState(WorldStateItem::patch(Default::default())),
-                context,
-            ],
-            MissingBaseline::MissingContext => vec![checkpoint, full],
-            MissingBaseline::IncompatibleContext => {
-                vec![
-                    checkpoint,
-                    full,
-                    turn_context(home.path(), "different-turn"),
-                ]
-            }
-        };
-        append_items(&path, items);
-        append_items(&path, [turn_complete("wake")]);
-
-        assert_reverse_scan_matches_full_history(home.path(), &path).await;
-    }
-}
-
-#[tokio::test]
-async fn fork_context_excludes_items_after_frozen_cutoff() {
-    let home = TempDir::new().expect("temp dir");
+async fn fork_context_excludes_items_after_frozen_cutoff() -> Result<(), Box<dyn std::error::Error>>
+{
+    let home = TempDir::new()?;
+    let destination_home = TempDir::new()?;
     let uuid = Uuid::from_u128(/*v*/ 1007);
-    let thread_id = ThreadId::from_string(&uuid.to_string()).expect("thread id");
+    let thread_id = ThreadId::from_string(&uuid.to_string())?;
+    let frozen = image_message("frozen message", "data:image/png;base64,aW1hZ2U=");
+    let checkpoint = serde_json::from_value(serde_json::json!({
+        "type": "compacted", "payload": {
+            "message": "checkpoint", "replacement_history": [], "window_number": 2,
+            "resume_metadata": {
+                "next_item_ordinal": 24,
+                "multi_agent_version": MultiAgentVersion::V2
+            }
+        }
+    }))?;
+    let settings = turn_context(home.path(), "later-turn");
     let path = write_ordinaled_paginated_rollout(
         home.path(),
         "2025-01-03T13-00-06",
         uuid,
-        [turn_started("frozen-turn"), user_message("frozen message")],
+        [
+            turn_started("frozen-turn"),
+            store_image(home.path(), thread_id, &frozen).await,
+            checkpoint,
+            store_image(
+                home.path(),
+                thread_id,
+                &image_message("later image", "data:image/png;base64,Yg=="),
+            )
+            .await,
+            settings.clone(),
+        ],
     );
-    let history_base =
-        history_position(path.as_path(), thread_id, /*end_ordinal_exclusive*/ 3);
-    append_items(path.as_path(), [user_message("later message")]);
+    // Only the post-cutoff image is corrupt. Scanning settings must never fetch its bytes.
+    let pool = test_config(home.path())
+        .sqlite
+        .open_read_write_pool(&codex_rollout::image_db_path(home.path()))
+        .await?;
+    let damaged = sqlx::query("UPDATE images SET bytes = X'00' WHERE bytes = X'62'")
+        .execute(&pool)
+        .await?;
+    assert_eq!(damaged.rows_affected(), 1);
+    pool.close().await;
     let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
     let lineage = store
-        .resolve_rollout_lineage(thread_id)
-        .await
-        .expect("resolve source lineage");
-    let session_meta = codex_rollout::read_session_meta_line(path.as_path())
-        .await
-        .expect("read source metadata");
-
-    let context = load_for_fork(lineage, Some(history_base))
-        .await
-        .expect("load frozen fork context");
-
-    let expected = vec![
-        RolloutItem::SessionMeta(session_meta),
-        turn_started("frozen-turn"),
-        user_message("frozen message"),
-    ];
+        .resolve_rollout_lineage(thread_id, /*initial_path*/ None)
+        .await?;
+    let prefix = history_position(&path, thread_id, /*end_ordinal_exclusive*/ 3);
+    let context = load_for_fork(destination_home.path(), lineage.clone(), Some(prefix)).await?;
+    let mut meta = codex_rollout::read_session_meta_line(&path).await?;
+    meta.meta.multi_agent_version = Some(MultiAgentVersion::V2);
+    let meta = RolloutItem::SessionMeta(Box::new(meta));
     assert_eq!(
-        serde_json::to_value(context).expect("serialize fork context"),
-        serde_json::to_value(expected).expect("serialize expected fork context")
+        serde_json::to_value(context)?,
+        serde_json::to_value([meta.clone(), turn_started("frozen-turn"), frozen])?
     );
+
+    // Settings and the next ordinal can be read past the cutoff without loading images.
+    let latest = store.load_latest_fork_settings(thread_id).await?;
+    assert_eq!(
+        serde_json::to_value(latest)?,
+        serde_json::to_value([meta, settings])?
+    );
+
+    let end = history_position(&path, thread_id, /*end_ordinal_exclusive*/ 6);
+    load_for_fork(home.path(), lineage.clone(), Some(end))
+        .await
+        .expect_err("replay must validate the image");
+    assert_eq!(next_fork_item_ordinal(lineage, end).await?, 24);
+    Ok(())
+}
+
+#[tokio::test]
+async fn compacted_fork_preview_uses_only_deliveries_within_the_frozen_prefix() {
+    let cron = "Automation: Build\nAutomation ID: build\nAutomation memory: /tmp/memory\nLast run: never\n\nCheck the build.";
+    let heartbeat = "<heartbeat><automation_id>a</automation_id><current_time_iso>2026-12-14T12:00:00Z</current_time_iso><instructions>Check the build.</instructions></heartbeat>";
+    for (namespace, name, kind, text) in [
+        (
+            "tasks",
+            "assign",
+            Some(FunctionCallOutputKind::Delegation),
+            "Check the build.",
+        ),
+        (
+            "tasks",
+            "schedule",
+            Some(FunctionCallOutputKind::Automation),
+            cron,
+        ),
+        ("agent", "automation_run", None, heartbeat),
+        ("codex_app", "automation_update", None, cron),
+    ] {
+        assert_compacted_fork_preview(namespace, name, kind, text).await;
+    }
+}
+
+async fn assert_compacted_fork_preview(
+    namespace: &str,
+    name: &str,
+    kind: Option<FunctionCallOutputKind>,
+    text: &str,
+) {
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let state = codex_state::StateRuntime::init(
+        config.sqlite.clone(),
+        config.default_model_provider_id.clone(),
+    )
+    .await
+    .expect("initialize state database");
+    let store = LocalThreadStore::new(config, Some(state));
+    let uuid = Uuid::from_u128(/*v*/ 1010);
+    let thread_id = ThreadId::from_u128(uuid.as_u128());
+    let output = |turn_id: &str, namespace: &str, name: &str, kind, text: &str| {
+        RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+            content_token_count: None,
+            thread_id,
+            turn_id: turn_id.into(),
+            item: TurnItem::FunctionCallOutput(FunctionCallOutputItem {
+                id: format!("{turn_id}-{name}"),
+                name: name.into(),
+                namespace: Some(namespace.into()),
+                kind,
+                is_steer: false,
+                output: FunctionCallOutputBody::Text(text.into()),
+            }),
+            started_at_ms: Some(0),
+            completed_at_ms: 0,
+        }))
+    };
+    write_ordinaled_paginated_rollout(
+        home.path(),
+        "2025-01-03T13-00-06",
+        uuid,
+        [
+            turn_started("scheduled"),
+            output(
+                "scheduled",
+                "codex_app",
+                "create_thread",
+                Some(FunctionCallOutputKind::Automation),
+                "Scheduled task.",
+            ),
+            output(
+                "scheduled",
+                "codex_app",
+                "automation_update",
+                Some(FunctionCallOutputKind::ToolResult),
+                "Automation: Receipt\nAutomation ID: receipt\nAutomation memory: /tmp/memory\nLast run: never\n\nIgnore this.",
+            ),
+            compacted("before delivery", Some(Vec::new())),
+            turn_complete("scheduled"),
+            turn_started("assigned"),
+            output("assigned", namespace, name, kind, text),
+            compacted("after delivery", Some(Vec::new())),
+            turn_complete("assigned"),
+            turn_started("later"),
+            completed_user_message("later", "Follow up."),
+            turn_complete("later"),
+        ],
+    );
+
+    for (last_turn, expected) in [
+        ("scheduled", None),
+        ("assigned", Some("Check the build.")),
+        ("later", Some("Check the build.")),
+    ] {
+        let fork = store
+            .prepare_fork(PrepareForkParams {
+                thread_id,
+                boundary: ForkBoundary::ThroughTurn(last_turn.into()),
+            })
+            .await
+            .expect("prepare bounded fork");
+        assert_eq!(fork.preview_before_compaction.as_deref(), expected);
+    }
 }
 
 #[tokio::test]
@@ -255,7 +412,7 @@ async fn fork_version_stops_before_older_segments_once_resolved() {
         let head = RolloutLine {
             timestamp: "2025-01-03T13:02:01Z".to_string(),
             ordinal: Some(0),
-            item: RolloutItem::SessionMeta(source_meta.clone()),
+            item: RolloutItem::SessionMeta(Box::new(source_meta.clone())),
         };
         std::fs::write(
             &child_path,
@@ -265,33 +422,44 @@ async fn fork_version_stops_before_older_segments_once_resolved() {
             ),
         )
         .expect("write child metadata");
-        let RolloutItem::TurnContext(mut context) = turn_context(home.path(), "version-turn")
+        let RolloutItem::Compacted(mut compacted) =
+            compacted("version compaction", Some(Vec::new()))
         else {
             unreachable!();
         };
-        context.multi_agent_version = Some(MultiAgentVersion::V2);
+        compacted.resume_metadata = Some(codex_rollout::CompactionResumeMetadata {
+            next_item_ordinal: None,
+            rejected_audio_file_ids: Default::default(),
+            spawn_environment_grant: None,
+            dynamic_tools: None,
+            observation_clock_floor_ms: None,
+            multi_agent_version: Some(MultiAgentVersion::V2),
+            last_started_turn_id: None,
+            turn_attribution: None,
+            previous_turn_settings: None,
+        });
         append_items(
             &child_path,
             [
-                RolloutItem::TurnContext(context),
+                RolloutItem::Compacted(compacted),
                 turn_context(home.path(), "unset-turn"),
             ],
         );
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
         let lineage = store
-            .resolve_rollout_lineage(child_id)
+            .resolve_rollout_lineage(child_id, /*initial_path*/ None)
             .await
             .expect("resolve source lineage");
-        // No checkpoint exists. A full model-context read would reach this missing segment.
+        // The usable compaction should stop the scan before it reaches this missing segment.
         std::fs::remove_file(root_path).expect("remove older segment after resolving lineage");
 
-        let context = load_for_fork(lineage, /*history_base*/ None)
+        let context = load_for_fork(home.path(), lineage, /*history_base*/ None)
             .await
             .expect("resolve version without reading older segments");
         source_meta.meta.multi_agent_version = stored_version.or(Some(MultiAgentVersion::V2));
         assert_eq!(
             serde_json::to_value(context).expect("serialize fork context"),
-            serde_json::to_value(vec![RolloutItem::SessionMeta(source_meta)])
+            serde_json::to_value(vec![RolloutItem::SessionMeta(Box::new(source_meta))])
                 .expect("serialize expected context")
         );
     }
@@ -331,91 +499,58 @@ async fn fork_version_respects_inherited_segment_cutoffs() {
     );
     let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
     let lineage = store
-        .resolve_rollout_lineage(child_id)
+        .resolve_rollout_lineage(child_id, /*initial_path*/ None)
         .await
         .expect("resolve source lineage");
     let mut source_meta = codex_rollout::read_session_meta_line(&child_path)
         .await
         .expect("read child metadata");
 
-    let context = load_for_fork(lineage, /*history_base*/ None)
+    let context = load_for_fork(home.path(), lineage, /*history_base*/ None)
         .await
         .expect("recover version from inherited prefix");
     source_meta.meta.multi_agent_version = Some(MultiAgentVersion::V2);
     assert_eq!(
         serde_json::to_value(context).expect("serialize fork context"),
-        serde_json::to_value(vec![RolloutItem::SessionMeta(source_meta)])
+        serde_json::to_value(vec![RolloutItem::SessionMeta(Box::new(source_meta))])
             .expect("serialize expected context")
     );
 }
 
 #[tokio::test]
-async fn loads_turn_metadata_across_an_older_checkpoint() {
-    let home = TempDir::new().expect("temp dir");
-    let uuid = Uuid::from_u128(/*v*/ 1006);
-    let thread_id = codex_protocol::ThreadId::from_string(&uuid.to_string()).expect("thread id");
-    write_paginated_rollout(
-        home.path(),
-        "2025-01-03T13-00-05",
-        uuid,
-        [
-            turn_started("turn-0"),
-            user_message("oldest turn"),
-            completed_user_message("turn-0", "oldest turn"),
-            turn_context(home.path(), "turn-0"),
-            turn_complete("turn-0"),
-            turn_started("turn-1"),
-            user_message("metadata turn"),
-            completed_user_message("turn-1", "metadata turn"),
-            turn_context(home.path(), "turn-1"),
-            compacted("older checkpoint", Some(Vec::new())),
-            turn_complete("turn-1"),
-            turn_started("turn-2"),
-            compacted("latest checkpoint", Some(Vec::new())),
-            turn_complete("turn-2"),
-        ],
-    );
-    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
-
-    let context = store
-        .load_latest_model_context(LoadThreadHistoryParams {
-            thread_id,
-            include_archived: false,
-        })
-        .await
-        .expect("load model context");
-
-    assert!(context.items.iter().any(|item| {
-        matches!(item, RolloutItem::Compacted(compacted) if compacted.message == "latest checkpoint")
-    }));
-    assert!(context.items.iter().any(|item| {
-        matches!(item, RolloutItem::TurnContext(context) if context.turn_id.as_deref() == Some("turn-1"))
-    }));
-    assert!(!context.items.iter().any(|item| {
-        matches!(item, RolloutItem::TurnContext(context) if context.turn_id.as_deref() == Some("turn-0"))
-    }));
-}
-
-#[tokio::test]
 async fn returns_scanned_full_history_for_unsupported_compaction() {
-    let home = TempDir::new().expect("temp dir");
-    let uuid = Uuid::from_u128(/*v*/ 1002);
-    let path = write_paginated_rollout(
-        home.path(),
-        "2025-01-03T13-00-01",
-        uuid,
-        [
-            turn_started("turn-1"),
-            user_message("turn"),
-            completed_user_message("turn-1", "turn"),
-            turn_context(home.path(), "turn-1"),
-            compacted("usable checkpoint", Some(Vec::new())),
-            compacted("legacy checkpoint", /*replacement_history*/ None),
-            turn_complete("turn-1"),
-        ],
-    );
+    enum MissingField {
+        ReplacementHistory,
+        WindowNumber,
+    }
 
-    assert_reverse_scan_matches_full_history(home.path(), path.as_path()).await;
+    for (index, missing_field) in [MissingField::ReplacementHistory, MissingField::WindowNumber]
+        .into_iter()
+        .enumerate()
+    {
+        let home = TempDir::new().expect("temp dir");
+        let uuid = Uuid::from_u128(1002 + index as u128);
+        let mut unsupported = compacted("unsupported compaction", Some(Vec::new()));
+        let RolloutItem::Compacted(unsupported_compaction) = &mut unsupported else {
+            unreachable!("compacted helper returns a compaction");
+        };
+        match missing_field {
+            MissingField::ReplacementHistory => unsupported_compaction.replacement_history = None,
+            MissingField::WindowNumber => unsupported_compaction.window_number = None,
+        }
+        let path = write_paginated_rollout(
+            home.path(),
+            "2025-01-03T13-00-01",
+            uuid,
+            [
+                user_message("older history"),
+                compacted("older usable compaction", Some(Vec::new())),
+                unsupported,
+            ],
+        );
+
+        assert_reverse_scan_matches_full_history(home.path(), path.as_path()).await;
+    }
 }
 
 #[tokio::test]
@@ -436,83 +571,6 @@ async fn returns_scanned_full_history_at_bof_without_checkpoint() {
     );
 
     assert_reverse_scan_matches_full_history(home.path(), path.as_path()).await;
-}
-
-#[tokio::test]
-async fn uses_agent_message_turn_context_without_scanning_older_turn() {
-    let home = TempDir::new().expect("temp dir");
-    let uuid = Uuid::from_u128(/*v*/ 1004);
-    let thread_id = codex_protocol::ThreadId::from_string(&uuid.to_string()).expect("thread id");
-    write_paginated_rollout(
-        home.path(),
-        "2025-01-03T13-00-03",
-        uuid,
-        [
-            turn_started("turn-1"),
-            user_message("older turn"),
-            completed_user_message("turn-1", "older turn"),
-            turn_context(home.path(), "turn-1"),
-            compacted("checkpoint", Some(Vec::new())),
-            turn_complete("turn-1"),
-            turn_started("turn-2"),
-            turn_context(home.path(), "turn-2"),
-            agent_message("child done"),
-            turn_complete("turn-2"),
-        ],
-    );
-    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
-
-    let context = store
-        .load_latest_model_context(LoadThreadHistoryParams {
-            thread_id,
-            include_archived: false,
-        })
-        .await
-        .expect("load model context");
-
-    assert!(context.items.iter().any(|item| {
-        matches!(item, RolloutItem::TurnContext(context) if context.turn_id.as_deref() == Some("turn-2"))
-    }));
-    assert!(!context.items.iter().any(|item| {
-        matches!(item, RolloutItem::TurnContext(context) if context.turn_id.as_deref() == Some("turn-1"))
-    }));
-}
-
-#[tokio::test]
-async fn ignores_contextual_user_messages_when_selecting_turn_context() {
-    let home = TempDir::new().expect("temp dir");
-    let uuid = Uuid::from_u128(/*v*/ 1005);
-    let thread_id = codex_protocol::ThreadId::from_string(&uuid.to_string()).expect("thread id");
-    write_paginated_rollout(
-        home.path(),
-        "2025-01-03T13-00-04",
-        uuid,
-        [
-            turn_started("turn-1"),
-            user_message("real user turn"),
-            completed_user_message("turn-1", "real user turn"),
-            turn_context(home.path(), "turn-1"),
-            compacted("checkpoint", Some(Vec::new())),
-            turn_complete("turn-1"),
-            turn_started("turn-2"),
-            contextual_user_message(),
-            turn_context(home.path(), "turn-2"),
-            turn_complete("turn-2"),
-        ],
-    );
-    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
-
-    let context = store
-        .load_latest_model_context(LoadThreadHistoryParams {
-            thread_id,
-            include_archived: false,
-        })
-        .await
-        .expect("load model context");
-
-    assert!(context.items.iter().any(|item| {
-        matches!(item, RolloutItem::TurnContext(context) if context.turn_id.as_deref() == Some("turn-1"))
-    }));
 }
 
 #[tokio::test]
@@ -541,13 +599,14 @@ async fn replays_nested_archived_lineage_from_frozen_prefix() {
 
     let middle_uuid = Uuid::from_u128(/*v*/ 2002);
     let middle_id = ThreadId::from_string(&middle_uuid.to_string()).expect("middle id");
+    let inherited = image_message("middle inherited", "data:image/png;base64,cm9vdA==");
     let middle_path = write_ordinaled_paginated_rollout(
         home.path(),
         "2025-01-03T13-01-01",
         middle_uuid,
         [
             turn_started("middle-turn"),
-            user_message("middle inherited"),
+            store_image(home.path(), middle_id, &inherited).await,
             completed_user_message("middle-turn", "middle inherited"),
             turn_context(home.path(), "middle-turn"),
             turn_complete("middle-turn"),
@@ -564,13 +623,14 @@ async fn replays_nested_archived_lineage_from_frozen_prefix() {
 
     let child_uuid = Uuid::from_u128(/*v*/ 2003);
     let child_id = ThreadId::from_string(&child_uuid.to_string()).expect("child id");
+    let local = image_message("child local", "data:image/png;base64,Y2hpbGQ=");
     let child_path = write_ordinaled_paginated_rollout(
         home.path(),
         "2025-01-03T13-01-02",
         child_uuid,
         [
             turn_started("child-turn"),
-            user_message("child local"),
+            store_image(home.path(), child_id, &local).await,
             completed_user_message("child-turn", "child local"),
             turn_context(home.path(), "child-turn"),
             turn_complete("child-turn"),
@@ -602,15 +662,15 @@ async fn replays_nested_archived_lineage_from_frozen_prefix() {
         .await
         .expect("read child metadata");
     let expected = vec![
-        RolloutItem::SessionMeta(child_meta),
+        RolloutItem::SessionMeta(Box::new(child_meta)),
         compacted("root checkpoint", Some(Vec::new())),
         turn_started("middle-turn"),
-        user_message("middle inherited"),
+        inherited,
         completed_user_message("middle-turn", "middle inherited"),
         turn_context(home.path(), "middle-turn"),
         turn_complete("middle-turn"),
         turn_started("child-turn"),
-        user_message("child local"),
+        local,
         completed_user_message("child-turn", "child local"),
         turn_context(home.path(), "child-turn"),
         turn_complete("child-turn"),
@@ -659,6 +719,18 @@ fn write_paginated_rollout<const N: usize>(
     path
 }
 
+async fn store_image(home: &Path, thread_id: ThreadId, message: &RolloutItem) -> RolloutItem {
+    let mut stored = message.clone();
+    codex_rollout::externalize_rollout_images(
+        home,
+        codex_rollout::RolloutImageOwner::new(thread_id.into(), thread_id),
+        std::slice::from_mut(&mut stored),
+    )
+    .await
+    .expect("store image");
+    stored
+}
+
 fn write_ordinaled_paginated_rollout<const N: usize>(
     home: &Path,
     timestamp: &str,
@@ -681,7 +753,7 @@ fn write_ordinaled_paginated_rollout<const N: usize>(
         writeln!(
             file,
             "{}",
-            serde_json::to_string(&line).expect("serialize line")
+            codex_rollout::encode_rollout_line(&line).expect("serialize line")
         )
         .expect("append rollout line");
     }
@@ -767,7 +839,7 @@ fn append_items(path: &Path, items: impl IntoIterator<Item = RolloutItem>) {
         writeln!(
             file,
             "{}",
-            serde_json::to_string(&line).expect("serialize line")
+            codex_rollout::encode_rollout_line(&line).expect("serialize line")
         )
         .expect("append rollout line");
     }
@@ -775,7 +847,10 @@ fn append_items(path: &Path, items: impl IntoIterator<Item = RolloutItem>) {
 
 fn turn_started(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
+        turn_attribution: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
+        root_turn_id: None,
         trace_id: None,
         started_at: None,
         model_context_window: Some(128_000),
@@ -785,7 +860,9 @@ fn turn_started(turn_id: &str) -> RolloutItem {
 
 fn turn_complete(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
+        root_turn_id: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         last_agent_message: None,
         error: None,
         started_at: None,
@@ -798,6 +875,8 @@ fn turn_complete(turn_id: &str) -> RolloutItem {
 fn user_message(message: &str) -> RolloutItem {
     RolloutItem::ResponseItem(
         ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
             id: None,
             role: "user".to_string(),
             content: vec![ContentItem::InputText {
@@ -810,12 +889,28 @@ fn user_message(message: &str) -> RolloutItem {
     )
 }
 
+fn image_message(message: &str, image_url: &str) -> RolloutItem {
+    let mut item = user_message(message);
+    if let RolloutItem::ResponseItem(response_item) = &mut item
+        && let ResponseItem::Message { content, .. } = &mut response_item.item
+    {
+        content.push(ContentItem::InputImage {
+            image: codex_protocol::models::ImageReference::Inline {
+                image_url: Arc::from(image_url),
+            },
+            detail: None,
+        });
+    }
+    item
+}
+
 fn contextual_user_message() -> RolloutItem {
     user_message("<environment_context>context only</environment_context>")
 }
 
 fn completed_user_message(turn_id: &str, message: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+        content_token_count: None,
         thread_id: codex_protocol::ThreadId::from_string("00000000-0000-0000-0000-000000000000")
             .expect("fixture thread id"),
         turn_id: turn_id.to_string(),
@@ -832,51 +927,30 @@ fn completed_user_message(turn_id: &str, message: &str) -> RolloutItem {
     }))
 }
 
-fn agent_message(message: &str) -> RolloutItem {
-    RolloutItem::ResponseItem(
-        ResponseItem::AgentMessage {
-            id: None,
-            author: "worker".to_string(),
-            recipient: "root".to_string(),
-            content: vec![AgentMessageInputContent::InputText {
-                text: message.to_string(),
-            }],
-            internal_chat_message_metadata_passthrough: None,
-        }
-        .into(),
-    )
-}
-
 fn turn_context(root: &Path, turn_id: &str) -> RolloutItem {
     RolloutItem::TurnContext(TurnContextItem {
         turn_id: Some(turn_id.to_string()),
         root_turn_id: None,
+        direct_only_tool_namespaces: None,
+        disabled_plugin_ids: None,
         cwd: serde_json::from_value(serde_json::json!(root)).expect("absolute cwd"),
-        workspace_roots: None,
-        current_date: None,
-        timezone: None,
         approval_policy: AskForApproval::Never,
         approvals_reviewer: None,
-        sandbox_policy: SandboxPolicy::new_read_only_policy(),
-        permission_profile: None,
+        permission_profile: codex_protocol::models::PermissionProfile::read_only(),
         active_permission_profile: None,
-        network: None,
-        file_system_sandbox_policy: None,
         model: "test-model".to_string(),
         comp_hash: None,
-        personality: None,
         collaboration_mode: None,
         multi_agent_version: None,
-        multi_agent_mode: None,
         realtime_active: None,
         cyber_access_program: None,
         effort: None,
-        summary: ReasoningSummary::Auto,
+        summary: Some(ReasoningSummary::Auto),
     })
 }
 
 fn compacted(message: &str, replacement_history: Option<Vec<ResponseItem>>) -> RolloutItem {
-    RolloutItem::Compacted(CompactedItem {
+    RolloutItem::Compacted(Box::new(CompactedItem {
         message: message.to_string(),
         replacement_history: replacement_history
             .map(|items| items.into_iter().map(Into::into).collect()),
@@ -889,5 +963,6 @@ fn compacted(message: &str, replacement_history: Option<Vec<ResponseItem>>) -> R
         window_id: None,
         compaction_response_id: None,
         latest_token_usage_record: None,
-    })
+        resume_metadata: None,
+    }))
 }

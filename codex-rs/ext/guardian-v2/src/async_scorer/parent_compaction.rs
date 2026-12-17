@@ -7,6 +7,7 @@ use codex_extension_api::ResponseItem;
 use codex_protocol::protocol::TruncationPolicy;
 
 use super::config::GuardianV2Config;
+use super::config::MAX_MODEL_CONTEXT_ITEM_TOKENS;
 use super::sampler::LunaSampler;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -19,7 +20,6 @@ pub(super) enum ParentCompactionError {
 
 pub(super) struct ParentCompaction {
     pub(super) item: Option<ResponseItem>,
-    pub(super) model_hash: Option<String>,
 }
 
 pub(super) fn select_parent_compaction(
@@ -27,80 +27,55 @@ pub(super) fn select_parent_compaction(
     config: &GuardianV2Config,
     history: &dyn ConversationHistorySnapshot,
     sampler: &LunaSampler,
-    legacy_model_hash: Option<&str>,
 ) -> Result<ParentCompaction, ParentCompactionError> {
-    let model_hash = match mode {
-        GuardianContextMode::Legacy => legacy_model_hash,
-        GuardianContextMode::ThreadOwned => history.latest_compaction_model_hash(),
-    };
+    if mode == GuardianContextMode::Independent {
+        return Ok(ParentCompaction { item: None });
+    }
+    // A different model may have produced the checkpoint before the current tool call.
+    let checkpoint = history.latest_compaction();
+    let compatible =
+        checkpoint.is_some_and(|checkpoint| sampler.supports_parent_compaction(checkpoint));
     if mode == GuardianContextMode::ThreadOwned
-        && history.items().any(|item| {
-            matches!(
-                item,
-                ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-            )
-        })
-        && (!config.reuse_parent_compaction || !sampler.supports_parent_compaction(model_hash))
+        && checkpoint.is_some()
+        && (!config.reuse_parent_compaction || !compatible)
     {
         return Err(ParentCompactionError::RequiresSync);
     }
     let item = if config.reuse_parent_compaction {
-        match encrypted_parent_compaction(history.items(), config.max_parent_compaction_tokens) {
-            Ok(item) => item,
+        match encrypted_parent_compaction(checkpoint, config.max_parent_compaction_tokens) {
+            // Legacy can use raw history, but oversized items must still fail validation.
+            Ok(item) => item.filter(|_| compatible),
             Err(ParentCompactionError::Unusable) if mode == GuardianContextMode::Legacy => None,
             Err(error) => return Err(error),
         }
     } else {
         None
     };
-    // Legacy has raw history, so it can omit an incompatible checkpoint. Validate its size
-    // before omission, preserving the previous failure behavior for oversized items.
-    let item = item.filter(|_| {
-        mode == GuardianContextMode::ThreadOwned || sampler.supports_parent_compaction(model_hash)
-    });
-    Ok(ParentCompaction {
-        item,
-        model_hash: model_hash.map(str::to_owned),
-    })
+    Ok(ParentCompaction { item })
 }
 
 // An unusable latest compaction must never fall back to an older one. Missing
 // encrypted content is rejected here; only legacy callers may omit that checkpoint.
-fn encrypted_parent_compaction<'a>(
-    items: impl Iterator<Item = &'a ResponseItem>,
+fn encrypted_parent_compaction(
+    checkpoint: Option<codex_history::CompactionCheckpoint<'_>>,
     max_parent_compaction_tokens: usize,
 ) -> Result<Option<ResponseItem>, ParentCompactionError> {
-    let max_compaction_bytes = TruncationPolicy::Tokens(max_parent_compaction_tokens).byte_budget();
-    let Some(item) = items
-        .filter(|item| {
-            matches!(
-                item,
-                ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-            )
-        })
-        .last()
-    else {
+    // Keep the previous maximum configured wire allowance as a separate hard
+    // bound; the configured token budget measures model cost, not ciphertext.
+    let max_compaction_bytes =
+        TruncationPolicy::Tokens(MAX_MODEL_CONTEXT_ITEM_TOKENS).byte_budget();
+    let Some(checkpoint) = checkpoint else {
         return Ok(None);
     };
-
-    let encrypted_content = match item {
-        ResponseItem::Compaction {
-            id: Some(_),
-            encrypted_content,
-            ..
-        }
-        | ResponseItem::ContextCompaction {
-            id: Some(_),
-            encrypted_content: Some(encrypted_content),
-            ..
-        } => encrypted_content,
-        _ => return Err(ParentCompactionError::Unusable),
-    };
-    if encrypted_content.is_empty() {
+    if !checkpoint.is_usable() {
         return Err(ParentCompactionError::Unusable);
     }
+    let item = checkpoint.item;
     let serialized = serde_json::to_vec(item).map_err(|_| ParentCompactionError::Serialization)?;
-    if serialized.len() > max_compaction_bytes {
+    if serialized.len() > max_compaction_bytes
+        || codex_guardian_context::estimate_input_tokens_from_serialized_len(item, serialized.len())
+            > max_parent_compaction_tokens
+    {
         return Err(ParentCompactionError::Oversized);
     }
 

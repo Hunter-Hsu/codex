@@ -4,6 +4,9 @@ use crate::plugins::test_support::load_plugins_config;
 use crate::plugins::test_support::write_curated_plugin_sha;
 use crate::plugins::test_support::write_openai_api_curated_marketplace;
 use crate::plugins::test_support::write_plugins_feature_config;
+use crate::session::step_context::StepContext;
+use crate::session::tests::make_session_and_context;
+use crate::turn_diff_tracker::TurnDiffTracker;
 use codex_config::CONFIG_TOML_FILE;
 use codex_config::config_toml::ConfigToml;
 use codex_config::types::ToolSuggestConfig;
@@ -14,6 +17,7 @@ use codex_core_plugins::PluginInstallRequest;
 use codex_core_plugins::startup_sync::curated_plugins_repo_path;
 use codex_login::test_support::auth_manager_from_optional_auth;
 use codex_rmcp_client::ElicitationResponse;
+use codex_tools::DiscoverableConnectorInfo;
 use codex_tools::DiscoverablePluginInfo;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use core_test_support::PathExt;
@@ -21,6 +25,56 @@ use pretty_assertions::assert_eq;
 use rmcp::model::ElicitationAction;
 use serde_json::json;
 use tempfile::tempdir;
+use test_case::test_case;
+use tokio::sync::Mutex;
+
+#[test_case(ToolSuggestPresentation::ListTool; "legacy install")]
+#[test_case(ToolSuggestPresentation::RecommendationContext; "recommended plugin")]
+#[tokio::test]
+async fn request_plugin_install_rejects_restricted_threads(presentation: ToolSuggestPresentation) {
+    let (session, mut turn) = make_session_and_context().await;
+    turn.root_capabilities_restricted = true;
+    let turn = Arc::new(turn);
+    let arguments = match presentation {
+        ToolSuggestPresentation::ListTool => json!({
+            "tool_type": "connector",
+            "action_type": "install",
+            "tool_id": "connector_calendar",
+            "suggest_reason": "Read the calendar for this request"
+        }),
+        ToolSuggestPresentation::RecommendationContext => json!({
+            "plugin_id": "google-calendar@openai-curated-remote",
+            "suggest_reason": "Read the calendar for this request"
+        }),
+    };
+
+    let result = RequestPluginInstallHandler::new(Vec::new(), presentation)
+        .handle(ToolInvocation {
+            session: Arc::new(session),
+            step_context: StepContext::for_test(Arc::clone(&turn)),
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            tracker: Arc::new(Mutex::new(TurnDiffTracker::default())),
+            call_id: "call-1".into(),
+            tool_name: codex_tools::ToolName::plain(REQUEST_PLUGIN_INSTALL_TOOL_NAME),
+            source: crate::tools::context::ToolCallSource::Direct,
+            native_call: None,
+            environments: Default::default(),
+            payload: ToolPayload::Function {
+                arguments: arguments.to_string(),
+            },
+        })
+        .await;
+
+    let Err(err) = result else {
+        panic!("restricted request_plugin_install should fail");
+    };
+    assert_eq!(
+        err,
+        FunctionCallError::RespondToModel(
+            "request_plugin_install can only be used by the root thread".to_string(),
+        )
+    );
+}
 
 #[test]
 fn request_plugin_install_does_not_support_parallel_tool_calls() {
@@ -52,7 +106,7 @@ async fn verified_plugin_install_completed_requires_installed_plugin() {
 
     plugins_manager
         .install_plugin(
-            &config.plugins_config_input(),
+            &config.config_layer_stack,
             PluginInstallRequest {
                 plugin_name: "sample".to_string(),
                 marketplace_path: AbsolutePathBuf::try_from(
@@ -70,17 +124,6 @@ async fn verified_plugin_install_completed_requires_installed_plugin() {
         &refreshed_config,
         &plugins_manager,
     ));
-}
-
-#[test]
-fn remote_plugin_install_suggestions_skip_core_installed_verification() {
-    assert!(is_remote_plugin_install_suggestion(
-        "snowflake@openai-curated-remote"
-    ));
-    assert!(!is_remote_plugin_install_suggestion(
-        "snowflake@openai-curated"
-    ));
-    assert!(!is_remote_plugin_install_suggestion("Plugin_123"));
 }
 
 #[test]
@@ -240,22 +283,34 @@ id = "slack@openai-curated"
     );
 }
 
+#[test]
+fn install_requires_every_requested_connector_to_be_accessible() {
+    let mut calendar =
+        codex_connectors::merge::plugin_connector_to_app_info("calendar".to_string());
+    calendar.is_enabled = false;
+    calendar.is_accessible = true;
+    let gmail = codex_connectors::merge::plugin_connector_to_app_info("gmail".to_string());
+    let connectors = [calendar, gmail];
+
+    assert!(all_requested_connectors_picked_up(
+        &["calendar".to_string()],
+        &connectors,
+    ));
+    assert!(!all_requested_connectors_picked_up(
+        &["calendar".to_string(), "gmail".to_string()],
+        &connectors,
+    ));
+    assert!(!verified_connector_install_completed(
+        "missing",
+        &connectors
+    ));
+}
+
 fn connector_tool(id: &str, name: &str) -> DiscoverableTool {
-    DiscoverableTool::Connector(Box::new(AppInfo {
+    DiscoverableTool::from(DiscoverableConnectorInfo {
         id: id.to_string(),
         name: name.to_string(),
         description: None,
-        logo_url: None,
-        logo_url_dark: None,
-        icon_assets: None,
-        icon_dark_assets: None,
-        distribution_channel: None,
-        branding: None,
-        app_metadata: None,
-        labels: None,
         install_url: None,
-        is_accessible: false,
-        is_enabled: true,
-        plugin_display_names: Vec::new(),
-    }))
+    })
 }

@@ -12,6 +12,7 @@ use codex_extension_api::ToolContributor;
 use codex_extension_api::ToolExecutor;
 use codex_extension_api::ToolName;
 use codex_extension_api::ToolPayload;
+use codex_protocol::models::ContentItem;
 use codex_tools::ToolOutput;
 use codex_utils_absolute_path::test_support::PathBufExt;
 use codex_utils_absolute_path::test_support::PathExt;
@@ -194,16 +195,20 @@ async fn prompt_contribution_uses_memory_summary_when_enabled() {
     });
 
     let fragments = extension
-        .contribute_thread_context(&ExtensionData::new("session"), &thread_store)
+        .contribute_thread_context(
+            &ExtensionData::new("session"),
+            &thread_store,
+            &ExtensionData::new("step"),
+        )
         .await;
 
     assert_eq!(fragments.len(), 1);
     assert_eq!(fragments[0].slot(), PromptSlot::DeveloperPolicy);
-    assert!(
-        fragments[0]
-            .text()
-            .contains("Remember repository-specific implementation preferences.")
-    );
+    assert!(matches!(
+        fragments[0].content(),
+        ContentItem::InputText { text }
+            if text.contains("Remember repository-specific implementation preferences.")
+    ));
 }
 
 #[tokio::test]
@@ -230,6 +235,8 @@ async fn add_ad_hoc_note_tool_creates_note_file() {
             source: ToolCallSource::Direct,
             conversation_history: codex_extension_api::ConversationHistory::default(),
             turn_item_emitter: Arc::new(NoopTurnItemEmitter),
+            attachment_store: codex_core::passthrough_image_store(),
+            ephemeral: false,
             environments: Vec::new(),
             payload: payload.clone(),
         })
@@ -276,6 +283,8 @@ async fn add_ad_hoc_note_tool_rejects_paths_as_filenames() {
             source: ToolCallSource::Direct,
             conversation_history: codex_extension_api::ConversationHistory::default(),
             turn_item_emitter: Arc::new(NoopTurnItemEmitter),
+            attachment_store: codex_core::passthrough_image_store(),
+            ephemeral: false,
             environments: Vec::new(),
             payload,
         })
@@ -323,6 +332,8 @@ async fn read_tool_reads_memory_file() {
             source: ToolCallSource::Direct,
             conversation_history: codex_extension_api::ConversationHistory::default(),
             turn_item_emitter: Arc::new(NoopTurnItemEmitter),
+            attachment_store: codex_core::passthrough_image_store(),
+            ephemeral: false,
             environments: Vec::new(),
             payload: payload.clone(),
         })
@@ -440,6 +451,8 @@ async fn search_tool_accepts_multiple_queries() {
             source: ToolCallSource::Direct,
             conversation_history: codex_extension_api::ConversationHistory::default(),
             turn_item_emitter: Arc::new(NoopTurnItemEmitter),
+            attachment_store: codex_core::passthrough_image_store(),
+            ephemeral: false,
             environments: Vec::new(),
             payload: payload.clone(),
         })
@@ -490,9 +503,12 @@ async fn search_tool_accepts_windowed_all_match_mode() {
     tokio::fs::create_dir_all(&memory_root)
         .await
         .expect("create memories dir");
-    tokio::fs::write(memory_root.join("MEMORY.md"), "alpha\nmiddle\nneedle\n")
-        .await
-        .expect("write memory");
+    tokio::fs::write(
+        memory_root.join("MEMORY.md"),
+        "alpha\nalpha\nneedle\nmiddle\nalpha\n",
+    )
+    .await
+    .expect("write memory");
     let tool = memory_tool(&memory_root, crate::SEARCH_TOOL_NAME);
     let payload = ToolPayload::Function {
         arguments: json!({
@@ -516,6 +532,8 @@ async fn search_tool_accepts_windowed_all_match_mode() {
             source: ToolCallSource::Direct,
             conversation_history: codex_extension_api::ConversationHistory::default(),
             turn_item_emitter: Arc::new(NoopTurnItemEmitter),
+            attachment_store: codex_core::passthrough_image_store(),
+            ephemeral: false,
             environments: Vec::new(),
             payload: payload.clone(),
         })
@@ -534,9 +552,16 @@ async fn search_tool_accepts_windowed_all_match_mode() {
             "matches": [
                 {
                     "path": "MEMORY.md",
-                    "match_line_number": 1,
-                    "content_start_line_number": 1,
-                    "content": "alpha\nmiddle\nneedle",
+                    "match_line_number": 2,
+                    "content_start_line_number": 2,
+                    "content": "alpha\nneedle",
+                    "matched_queries": ["alpha", "needle"]
+                },
+                {
+                    "path": "MEMORY.md",
+                    "match_line_number": 3,
+                    "content_start_line_number": 3,
+                    "content": "needle\nmiddle\nalpha",
                     "matched_queries": ["alpha", "needle"]
                 }
             ],
@@ -572,6 +597,8 @@ async fn search_tool_rejects_legacy_single_query() {
             source: ToolCallSource::Direct,
             conversation_history: codex_extension_api::ConversationHistory::default(),
             turn_item_emitter: Arc::new(NoopTurnItemEmitter),
+            attachment_store: codex_core::passthrough_image_store(),
+            ephemeral: false,
             environments: Vec::new(),
             payload,
         })
@@ -585,10 +612,7 @@ async fn search_tool_rejects_legacy_single_query() {
     assert!(err.to_string().contains("query"));
 }
 
-fn memory_tool(
-    memory_root: &Path,
-    tool_name: &str,
-) -> Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>> {
+fn memory_tool(memory_root: &Path, tool_name: &str) -> Arc<dyn ToolExecutor> {
     let expected_tool_name = memory_tool_name(tool_name);
     crate::tools::memory_tools(
         LocalMemoriesBackend::from_memory_root(memory_root),

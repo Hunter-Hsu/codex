@@ -1,4 +1,5 @@
 use codex_http_client::Request;
+use codex_http_client::RetryAfter;
 use codex_http_client::TransportError;
 use rand::Rng;
 use std::future::Future;
@@ -31,7 +32,10 @@ impl RetryOn {
             TransportError::Timeout
             | TransportError::Connection(_)
             | TransportError::Network(_) => self.retry_transport,
-            _ => false,
+            TransportError::Build(_)
+            | TransportError::RetryLimit
+            | TransportError::Policy(_)
+            | TransportError::ResponseTooLarge { .. } => false,
         }
     }
 }
@@ -52,6 +56,7 @@ pub fn backoff(base: Duration, attempt: u64) -> Duration {
 pub enum RetryOperation {
     HttpRequest,
     Sampling,
+    LocalCompaction,
     RemoteCompactionV2,
 }
 
@@ -62,6 +67,7 @@ macro_rules! record_retry {
         let (layer, operation) = match $operation {
             $crate::RetryOperation::HttpRequest => ("http", "request"),
             $crate::RetryOperation::Sampling => ("stream", "sampling"),
+            $crate::RetryOperation::LocalCompaction => ("stream", "local_compaction"),
             $crate::RetryOperation::RemoteCompactionV2 => ("stream", "remote_compaction_v2"),
         };
 
@@ -96,9 +102,16 @@ where
                     .should_retry(&err, attempt, policy.max_attempts) =>
             {
                 let retry_attempt = attempt + 1;
-                let delay = backoff(policy.base_delay, retry_attempt);
+                let retry_after = err.retry_after();
+                let delay = retry_after
+                    .map(RetryAfter::remaining_delay)
+                    .unwrap_or_else(|| backoff(policy.base_delay, retry_attempt));
                 crate::record_retry!(retry_attempt, delay, RetryOperation::HttpRequest);
-                tokio::time::sleep(delay).await;
+                if let Some(retry_after) = retry_after {
+                    tokio::time::sleep_until(retry_after.deadline()).await;
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
             }
             Err(err) => return Err(err),
         }

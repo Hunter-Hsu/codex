@@ -22,24 +22,43 @@ async fn build_config(temp_dir: &TempDir) -> Config {
         .expect("config should build")
 }
 
-#[tokio::test]
-async fn remote_resume_restores_saved_server_profile_without_permission_overrides() -> Result<()> {
+#[test]
+fn remote_resume_restores_saved_server_profile_without_permission_overrides() -> Result<()> {
+    // The embedded server and client load full configurations on the same test thread.
+    const TEST_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("tui-resume-permissions".into())
+        .stack_size(TEST_STACK_SIZE_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(crate::boxed_future!(resume_with_saved_server_profile()))
+        })?
+        .join()
+        .expect("permission profile test thread panicked")
+}
+
+async fn resume_with_saved_server_profile() -> Result<()> {
     let home = tempfile::tempdir()?;
     std::fs::write(
         home.path().join("config.toml"),
         "default_permissions = \":workspace\"\n[permissions.server-only]\nextends = \":read-only\"\n",
     )?;
     let config = build_config(&home).await;
+    let overrides = crate::legacy_core::config::ConfigOverrides {
+        sandbox_mode: Some(codex_protocol::config_types::SandboxMode::ReadOnly),
+        approval_policy: Some(codex_protocol::protocol::AskForApproval::OnRequest),
+        ..Default::default()
+    };
     let client_config = ConfigBuilder::default()
+        .loader_overrides(codex_config::LoaderOverrides::without_managed_config_for_tests())
         .codex_home(home.path().to_path_buf())
         .cli_overrides(vec![(
             "default_permissions".to_string(),
             ":workspace".into(),
         )])
-        .harness_overrides(crate::legacy_core::config::ConfigOverrides {
-            default_permissions: Some(":read-only".into()),
-            ..Default::default()
-        })
+        .harness_overrides(overrides.clone())
         .build()
         .await?;
     let thread_id = ThreadId::from_string(
@@ -55,7 +74,7 @@ async fn remote_resume_restores_saved_server_profile_without_permission_override
     )?;
     let mut server = crate::start_embedded_app_server_for_picker(&config).await?;
     server.thread_params_mode = ThreadParamsMode::Remote;
-    let local_settings = crate::local_settings::LocalSettings::from(&client_config);
+    let local_settings = crate::test_support::client_settings(&client_config);
     let initial = server
         .resume_thread(
             &local_settings,
@@ -83,7 +102,7 @@ async fn remote_resume_restores_saved_server_profile_without_permission_override
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Some(codex_app_server_client::AppServerEvent::ServerNotification(notification)) =
-                server.next_event().await
+                server.next_event().await.map(|event| event.event)
                 && let codex_app_server_protocol::ServerNotification::ThreadSettingsUpdated(
                     settings,
                 ) = *notification
@@ -102,87 +121,71 @@ async fn remote_resume_restores_saved_server_profile_without_permission_override
     server.shutdown().await?;
 
     let mut server = crate::start_embedded_app_server_for_picker(&config).await?;
-    server.thread_params_mode = ThreadParamsMode::Remote;
-    let resumed = server
-        .resume_thread(
-            &local_settings,
-            client_config.clone(),
-            thread_id,
-            ResumeModelSettings::RestoreFromThread,
-        )
-        .await?;
-    assert_eq!(
-        resumed
-            .session
-            .active_permission_profile
-            .as_ref()
-            .map(|profile| profile.id.as_str()),
-        Some("server-only")
-    );
-    assert_eq!(
-        resumed.session.approval_policy,
-        codex_app_server_protocol::AskForApproval::Never
-    );
-    assert_eq!(
-        resumed.session.approvals_reviewer,
-        codex_protocol::config_types::ApprovalsReviewer::AutoReview
-    );
-    // A locally remembered profile may have been removed since selection.
-    let stale_selection = crate::app_event::PermissionProfileSelection {
-        profile_id: "removed-profile".into(),
-        approval_policy: None,
-        approvals_reviewer: None,
-        display_label: "removed-profile".into(),
-    };
-    let forked = server
-        .fork_thread_at(
-            &local_settings,
-            client_config.clone(),
-            thread_id,
-            /*last_turn_id*/ None,
-            /*before_turn_id*/ None,
-            ForkGoalContinuation::StartIfIdle,
-            Some(&stale_selection),
-        )
-        .await?;
-    assert_eq!(
-        forked
-            .session
-            .active_permission_profile
-            .as_ref()
-            .map(|profile| profile.id.as_str()),
-        Some("server-only")
-    );
-    assert_eq!(
-        forked.session.approval_policy,
-        codex_app_server_protocol::AskForApproval::Never
-    );
-    assert_eq!(
-        forked.session.approvals_reviewer,
-        codex_protocol::config_types::ApprovalsReviewer::AutoReview
-    );
-    let side = server
-        .fork_side_thread(&local_settings, client_config, thread_id)
-        .await?;
-    assert_eq!(
-        side.session.active_permission_profile.unwrap().id,
-        "server-only"
-    );
-    let explicit_config = ConfigBuilder::default()
-        .codex_home(home.path().to_path_buf())
-        .harness_overrides(crate::legacy_core::config::ConfigOverrides {
-            sandbox_mode: Some(codex_protocol::config_types::SandboxMode::ReadOnly),
-            approval_policy: Some(codex_protocol::protocol::AskForApproval::OnRequest),
-            ..Default::default()
-        })
-        .build()
-        .await?;
+    for mode in [ThreadParamsMode::Embedded, ThreadParamsMode::Remote] {
+        server.thread_params_mode = mode;
+        let resumed = server
+            .resume_thread_with_permission_overrides(
+                &local_settings,
+                client_config.clone(),
+                thread_id,
+                ResumeModelSettings::RestoreFromThread,
+                crate::resume_permissions::ResumePermissions::default(),
+            )
+            .await?;
+        let forked = server
+            .fork_thread_at(
+                &local_settings,
+                client_config.clone(),
+                /*parent_permissions*/ None,
+                thread_id,
+                /*last_turn_id*/ None,
+                /*before_turn_id*/ None,
+                ForkGoalContinuation::StartIfIdle,
+                /*selected_profile*/ None,
+            )
+            .await?;
+        let side = server
+            .fork_side_thread(
+                &local_settings,
+                client_config.clone(),
+                /*parent_permissions*/ None,
+                thread_id,
+                /*selected_profile*/ None,
+                crate::app_server_session::SideChatStorage::Temporary,
+            )
+            .await?;
+        let cli = server
+            .fork_thread_with_permission_mode(
+                &local_settings,
+                client_config.clone(),
+                thread_id,
+                ForkPermissionMode::Launch(Default::default()),
+            )
+            .await?;
+        for thread in [resumed, forked, side, cli] {
+            let session = thread.session;
+            assert_eq!(
+                (
+                    session.active_permission_profile.map(|profile| profile.id),
+                    session.approval_policy,
+                    session.approvals_reviewer,
+                ),
+                (
+                    Some("server-only".to_string()),
+                    codex_app_server_protocol::AskForApproval::Never,
+                    codex_protocol::config_types::ApprovalsReviewer::AutoReview,
+                ),
+            );
+        }
+    }
+    let choices =
+        crate::resume_permissions::ForkPermissions::from_overrides(&client_config, &overrides)?;
     let explicit_fork = server
         .fork_thread_with_permission_mode(
             &local_settings,
-            explicit_config,
+            client_config,
             thread_id,
-            ForkPermissionMode::OverrideFromCurrentConfig,
+            ForkPermissionMode::Launch(choices),
         )
         .await?;
     assert_eq!(
@@ -192,6 +195,41 @@ async fn remote_resume_restores_saved_server_profile_without_permission_override
     assert_eq!(
         explicit_fork.session.permission_profile,
         codex_protocol::models::PermissionProfile::read_only()
+    );
+    server.shutdown().await?;
+    let extra = tempfile::tempdir()?;
+    let overrides = crate::legacy_core::config::ConfigOverrides {
+        additional_writable_roots: vec![extra.path().to_path_buf()],
+        ..Default::default()
+    };
+    let mut server = crate::start_embedded_app_server_for_picker(&config).await?;
+    let resumed = server
+        .resume_thread_with_permission_overrides(
+            &local_settings,
+            config.clone(),
+            thread_id,
+            ResumeModelSettings::RestoreFromThread,
+            crate::resume_permissions::ResumePermissions::from_overrides(&config, &overrides),
+        )
+        .await?;
+    let err = super::super::confirm_added_directories(
+        &resumed.session,
+        &overrides.additional_writable_roots,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "The app server did not confirm --add-dir {}.",
+            extra.path().display()
+        )
+    );
+    assert!(
+        !resumed
+            .session
+            .permission_profile
+            .file_system_sandbox_policy()
+            .can_write_local_path_with_cwd(extra.path(), config.cwd.as_path())
     );
     server.shutdown().await?;
     Ok(())
@@ -214,14 +252,15 @@ async fn viewing_thread_reads_history_without_resuming_it() -> Result<()> {
     )?;
     let mut app_server = crate::start_embedded_app_server_for_picker(&config).await?;
     let next_request_id = app_server.next_request_id;
-    let viewed = app_server
+    let (viewed, notice) = app_server
         .read_thread_for_viewing(
             &config,
-            &crate::local_settings::LocalSettings::from(&config),
+            &crate::test_support::client_settings(&config),
             thread_id,
         )
         .await?;
 
+    assert_eq!(notice, None);
     assert_eq!(viewed.session.thread_id, thread_id);
     assert!(!viewed.turns.is_empty());
     assert!(!viewed.blocks_direct_input);
@@ -267,7 +306,7 @@ async fn legacy_resume_preserves_history_mode_after_picker_server_replacement() 
     let next_request_id = app_server.next_request_id;
     let resumed = app_server
         .resume_thread(
-            &crate::local_settings::LocalSettings::from(&config),
+            &crate::test_support::client_settings(&config),
             config,
             thread_id,
             ResumeModelSettings::RestoreFromThread,
@@ -318,7 +357,7 @@ async fn cached_legacy_resume_revalidates_history_across_migration_settings() ->
         let mut app_server =
             Box::pin(crate::start_embedded_app_server_for_picker(&startup_config)).await?;
         app_server.remember_thread_history_mode(legacy_thread_id, ThreadHistoryMode::Legacy);
-        let local_settings = crate::local_settings::LocalSettings::from(&resume_config);
+        let local_settings = crate::test_support::client_settings(&resume_config);
         let next_request_id = app_server.next_request_id;
         let legacy = {
             // Keep the large resume future off the Windows test thread's stack.
@@ -368,14 +407,14 @@ async fn rollout_maintenance_contention_disables_cached_legacy_resume_shortcut()
 
     let resumed = app_server
         .resume_thread(
-            &crate::local_settings::LocalSettings::from(&config),
+            &crate::test_support::client_settings(&config),
             config,
             thread_id,
             ResumeModelSettings::RestoreFromThread,
         )
         .await?;
 
-    assert_eq!(app_server.next_request_id, next_request_id + 3);
+    assert_eq!(app_server.next_request_id, next_request_id + 4);
     assert_eq!(resumed.session.thread_id, thread_id);
     assert_eq!(
         app_server
@@ -393,6 +432,7 @@ async fn rollout_maintenance_contention_disables_cached_legacy_resume_shortcut()
 async fn stale_legacy_history_mode_is_revalidated_before_resume() -> Result<()> {
     let codex_home = tempfile::tempdir().expect("tempdir");
     let config = build_config(&codex_home).await;
+    let local_settings = crate::test_support::client_settings(&config);
     let thread_id = ThreadId::from_string(
         &create_fake_paginated_rollout(
             codex_home.path(),
@@ -410,7 +450,7 @@ async fn stale_legacy_history_mode_is_revalidated_before_resume() -> Result<()> 
 
     let resumed = app_server
         .resume_thread(
-            &crate::local_settings::LocalSettings::from(&config),
+            &local_settings,
             config.clone(),
             thread_id,
             ResumeModelSettings::RestoreFromThread,
@@ -432,7 +472,7 @@ async fn stale_legacy_history_mode_is_revalidated_before_resume() -> Result<()> 
     assert!(
         app_server
             .resume_thread(
-                &crate::local_settings::LocalSettings::from(&config),
+                &local_settings,
                 config,
                 missing_thread_id,
                 ResumeModelSettings::RestoreFromThread

@@ -6,45 +6,54 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use clap::ArgGroup;
+use clap::builder::TypedValueParser;
+use codex_config::ConfigLayerSource;
 use codex_config::types::AppToolApproval;
+use codex_config::types::McpServerAuth;
 use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerOAuthConfig;
 use codex_config::types::McpServerTransportConfig;
+use codex_config::types::OAuthCredentialsStoreMode;
 use codex_core::McpManager;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::LoaderOverrides;
 use codex_core::config::edit::ConfigEditsBuilder;
 use codex_core::config::find_codex_home;
-use codex_core::config::load_global_mcp_servers;
 use codex_core::plugins_manager_for_config;
 use codex_exec_server::EnvironmentManager;
 use codex_exec_server::HttpClient;
 use codex_exec_server::RouteAwareHttpClient;
+use codex_extension_api::McpServerContributionContext;
 use codex_login::AuthManager;
 use codex_mcp::McpOAuthLoginSupport;
 use codex_mcp::McpRuntimeContext;
-use codex_mcp::ResolvedMcpOAuthScopes;
 use codex_mcp::apply_http_headers_helper;
 use codex_mcp::compute_auth_statuses;
 use codex_mcp::discover_supported_scopes;
+use codex_mcp::ema_auth_scope;
 use codex_mcp::oauth_login_support;
 use codex_mcp::resolve_oauth_callback;
 use codex_mcp::resolve_oauth_scopes;
-use codex_mcp::should_retry_without_scopes;
 use codex_protocol::protocol::McpAuthStatus;
 use codex_rmcp_client::McpOAuthCallbackMode;
 use codex_rmcp_client::McpOAuthClientRegistration;
 use codex_rmcp_client::OAuthDiscoveryTimeout;
 use codex_rmcp_client::StreamableHttpRedirectMode;
+use codex_rmcp_client::delete_enterprise_oauth_tokens;
 use codex_rmcp_client::delete_oauth_tokens;
-use codex_rmcp_client::perform_oauth_login;
 use codex_rmcp_client::resolve_mcp_oauth_callback_url;
 use codex_utils_cli::CliConfigOverrides;
 use codex_utils_cli::format_env_display;
+use codex_utils_redacted_string::RedactedString;
 
 use crate::cloud_config;
-use crate::plugin_cmd::load_cli_auth_manager;
+use crate::mcp_login::McpLoginMode;
+use crate::mcp_login::perform_oauth_login_retry_without_scopes;
+
+#[cfg(test)]
+#[path = "mcp_cmd_tests.rs"]
+mod tests;
 
 /// Subcommands:
 /// - `list`   — list configured servers (with `--json`)
@@ -155,6 +164,15 @@ pub struct AddMcpStreamableHttpArgs {
     #[arg(long = "oauth-client-id", value_name = "CLIENT_ID", requires = "url")]
     pub oauth_client_id: Option<String>,
 
+    /// Optional OAuth client secret for the pre-registered client.
+    #[arg(
+        long = "oauth-client-secret",
+        value_name = "CLIENT_SECRET",
+        value_parser = clap::builder::StringValueParser::new().map(RedactedString::from),
+        requires_all = ["url", "oauth_client_id"]
+    )]
+    pub oauth_client_secret: Option<RedactedString>,
+
     /// OAuth client-registration strategy for the immediate login only.
     #[arg(
         long = "oauth-client-registration",
@@ -197,6 +215,10 @@ pub struct LoginArgs {
     /// Name of the MCP server to authenticate with oauth.
     pub name: String,
 
+    /// Print the authorization URL and accept the callback URL without opening a browser.
+    #[arg(long)]
+    pub no_browser: bool,
+
     /// Comma-separated list of OAuth scopes to request.
     #[arg(long, value_delimiter = ',', value_name = "SCOPE,SCOPE")]
     pub scopes: Vec<String>,
@@ -237,7 +259,8 @@ impl McpCli {
                 run_get(&config, args).await?;
             }
             McpSubcommand::Add(args) => {
-                run_add(&config_overrides, args).await?;
+                let config = cloud_config::load_config(&config_overrides, loader_overrides).await?;
+                run_add(&config, args).await?;
             }
             McpSubcommand::Remove(args) => {
                 run_remove(&config_overrides, args).await?;
@@ -253,69 +276,6 @@ impl McpCli {
         }
 
         Ok(())
-    }
-}
-
-/// Preserve compatibility with servers that still expect the legacy empty-scope
-/// OAuth request. If a discovered-scope request is rejected by the provider,
-/// retry the login flow once without scopes.
-#[allow(clippy::too_many_arguments)]
-async fn perform_oauth_login_retry_without_scopes(
-    name: &str,
-    url: &str,
-    store_mode: codex_config::types::OAuthCredentialsStoreMode,
-    keyring_backend_kind: codex_config::types::AuthKeyringBackendKind,
-    http_headers: Option<HashMap<String, String>>,
-    env_http_headers: Option<HashMap<String, String>>,
-    resolved_scopes: &ResolvedMcpOAuthScopes,
-    oauth_client_id: Option<&str>,
-    client_registration: McpOAuthClientRegistration,
-    oauth_resource: Option<&str>,
-    callback_port: Option<u16>,
-    callback_url: Option<&str>,
-    global_callback_url: Option<&str>,
-    http_client: Arc<dyn HttpClient>,
-) -> Result<()> {
-    match perform_oauth_login(
-        name,
-        url,
-        store_mode,
-        keyring_backend_kind,
-        http_headers.clone(),
-        env_http_headers.clone(),
-        &resolved_scopes.scopes,
-        oauth_client_id,
-        client_registration,
-        oauth_resource,
-        callback_port,
-        callback_url,
-        global_callback_url,
-        Arc::clone(&http_client),
-    )
-    .await
-    {
-        Ok(()) => Ok(()),
-        Err(err) if should_retry_without_scopes(resolved_scopes, &err) => {
-            println!("OAuth provider rejected discovered scopes. Retrying without scopes…");
-            perform_oauth_login(
-                name,
-                url,
-                store_mode,
-                keyring_backend_kind,
-                http_headers,
-                env_http_headers,
-                &[],
-                oauth_client_id,
-                client_registration,
-                oauth_resource,
-                callback_port,
-                callback_url,
-                global_callback_url,
-                http_client,
-            )
-            .await
-        }
-        Err(err) => Err(err),
     }
 }
 
@@ -335,15 +295,7 @@ async fn validate_profile_v2_migration(
     Ok(())
 }
 
-async fn run_add(config_overrides: &CliConfigOverrides, add_args: AddArgs) -> Result<()> {
-    // Validate any provided overrides even though they are not currently applied.
-    let overrides = config_overrides
-        .parse_overrides()
-        .map_err(anyhow::Error::msg)?;
-    let config = Config::load_with_cli_overrides(overrides)
-        .await
-        .context("failed to load configuration")?;
-
+async fn run_add(config: &Config, add_args: AddArgs) -> Result<()> {
     let AddArgs {
         name,
         transport_args,
@@ -351,75 +303,100 @@ async fn run_add(config_overrides: &CliConfigOverrides, add_args: AddArgs) -> Re
 
     validate_server_name(&name)?;
 
-    let codex_home = find_codex_home().context("failed to resolve CODEX_HOME")?;
+    let codex_home = &config.codex_home;
 
-    let (transport, oauth_client_id, client_registration, oauth_resource) = match transport_args {
-        AddMcpTransportArgs {
-            stdio: Some(stdio), ..
-        } => {
-            let mut command_parts = stdio.command.into_iter();
-            let command_bin = command_parts
-                .next()
-                .ok_or_else(|| anyhow!("command is required"))?;
-            let command_args: Vec<String> = command_parts.collect();
+    let (transport, oauth_client_id, oauth_client_secret, client_registration, oauth_resource) =
+        match transport_args {
+            AddMcpTransportArgs {
+                stdio: Some(stdio), ..
+            } => {
+                let mut command_parts = stdio.command.into_iter();
+                let command_bin = command_parts
+                    .next()
+                    .ok_or_else(|| anyhow!("command is required"))?;
+                let command_args: Vec<String> = command_parts.collect();
 
-            let env_map = if stdio.env.is_empty() {
-                None
-            } else {
-                Some(stdio.env.into_iter().collect::<HashMap<_, _>>())
-            };
-            (
-                McpServerTransportConfig::Stdio {
-                    command: command_bin,
-                    args: command_args,
-                    env: env_map,
-                    env_vars: Vec::new(),
-                    cwd: None,
-                },
-                None,
-                McpOAuthClientRegistration::Auto,
-                None,
-            )
-        }
-        AddMcpTransportArgs {
-            streamable_http:
-                Some(AddMcpStreamableHttpArgs {
+                let env_map = if stdio.env.is_empty() {
+                    None
+                } else {
+                    Some(stdio.env.into_iter().collect::<HashMap<_, _>>())
+                };
+                (
+                    McpServerTransportConfig::Stdio {
+                        command: command_bin,
+                        args: command_args,
+                        env: env_map,
+                        env_vars: Vec::new(),
+                        cwd: None,
+                    },
+                    None,
+                    None,
+                    McpOAuthClientRegistration::Auto,
+                    None,
+                )
+            }
+            AddMcpTransportArgs {
+                streamable_http:
+                    Some(AddMcpStreamableHttpArgs {
+                        url,
+                        bearer_token_env_var,
+                        oauth_client_id,
+                        oauth_client_secret,
+                        oauth_client_registration,
+                        oauth_resource,
+                    }),
+                ..
+            } => (
+                McpServerTransportConfig::StreamableHttp {
                     url,
                     bearer_token_env_var,
-                    oauth_client_id,
-                    oauth_client_registration,
-                    oauth_resource,
-                }),
-            ..
-        } => (
-            McpServerTransportConfig::StreamableHttp {
-                url,
-                bearer_token_env_var,
-                http_headers: None,
-                env_http_headers: None,
-                http_headers_helper: None,
-            },
-            oauth_client_id,
-            oauth_client_registration
-                .map(McpOAuthClientRegistration::from)
-                .unwrap_or_default(),
-            oauth_resource,
-        ),
-        AddMcpTransportArgs { .. } => bail!("exactly one of --command or --url must be provided"),
-    };
+                    http_headers: None,
+                    env_http_headers: None,
+                    http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
+                },
+                oauth_client_id,
+                oauth_client_secret,
+                oauth_client_registration
+                    .map(McpOAuthClientRegistration::from)
+                    .unwrap_or_default(),
+                oauth_resource,
+            ),
+            AddMcpTransportArgs { .. } => {
+                bail!("exactly one of --command or --url must be provided")
+            }
+        };
+
+    if let Some(secret) = &oauth_client_secret {
+        if secret.trim().is_empty() {
+            bail!("--oauth-client-secret must not be empty");
+        }
+        if oauth_client_id
+            .as_deref()
+            .is_none_or(|client_id| client_id.trim().is_empty())
+        {
+            bail!("--oauth-client-secret requires a nonempty --oauth-client-id");
+        }
+    }
 
     // Discover once before saving so a new registered client keeps the exact
     // callback its provider expects, including issuer-bound stable callbacks.
     let http_client: Arc<dyn HttpClient> = Arc::new(
         RouteAwareHttpClient::new(config.http_client_factory()).with_tls_backend_fallback(),
     );
-    let login_support = oauth_login_support(
-        &transport,
-        Arc::clone(&http_client),
-        OAuthDiscoveryTimeout::LOCAL,
-        StreamableHttpRedirectMode::Legacy,
-    )
-    .await;
+    let local_login_enabled =
+        config.mcp_oauth_credentials_store_mode != OAuthCredentialsStoreMode::Disabled;
+    let login_support = if local_login_enabled || oauth_client_id.is_some() {
+        oauth_login_support(
+            &transport,
+            Arc::clone(&http_client),
+            OAuthDiscoveryTimeout::LOCAL,
+            StreamableHttpRedirectMode::Legacy,
+        )
+        .await
+    } else {
+        McpOAuthLoginSupport::Unsupported
+    };
     // A stable callback requires confirmed issuer support. Discovery failures
     // and servers without support both retain the callback-ID mix-up defense.
     let callback_mode = match &login_support {
@@ -451,9 +428,12 @@ async fn run_add(config_overrides: &CliConfigOverrides, add_args: AddArgs) -> Re
         environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
         enabled: true,
         required: false,
+        startup_readiness: Default::default(),
         supports_parallel_tool_calls: false,
+        tool_input_schema_max_bytes: None,
         omit_tools_from: None,
         disabled_reason: None,
+        upstream_url: None,
         startup_timeout_sec: None,
         tool_timeout_sec: None,
         default_tools_approval_mode: None,
@@ -464,21 +444,18 @@ async fn run_add(config_overrides: &CliConfigOverrides, add_args: AddArgs) -> Re
             .clone()
             .map(|client_id| McpServerOAuthConfig {
                 client_id: Some(client_id),
+                client_secret: oauth_client_secret,
                 callback_url: callback_url.clone(),
                 callback_port: None,
+                ..Default::default()
             }),
         oauth_resource: oauth_resource.clone(),
         tools: HashMap::new(),
     };
 
-    let mut servers = load_global_mcp_servers(&codex_home)
-        .await
-        .with_context(|| format!("failed to load MCP servers from {}", codex_home.display()))?;
     let credential_name = new_entry.oauth_credential_name(&name);
-    servers.insert(name.clone(), new_entry);
-
-    ConfigEditsBuilder::new(&codex_home)
-        .replace_mcp_servers(&servers)
+    ConfigEditsBuilder::new(codex_home)
+        .set_mcp_server(&name, &new_entry)?
         .apply()
         .await
         .with_context(|| format!("failed to write MCP servers to {}", codex_home.display()))?;
@@ -486,6 +463,9 @@ async fn run_add(config_overrides: &CliConfigOverrides, add_args: AddArgs) -> Re
     println!("Added global MCP server '{name}'.");
     if let Some(callback_url) = &callback_url {
         println!("OAuth callback URL: {callback_url}");
+    }
+    if !local_login_enabled {
+        return Ok(());
     }
     match login_support {
         McpOAuthLoginSupport::Supported(oauth_config) => {
@@ -503,7 +483,7 @@ async fn run_add(config_overrides: &CliConfigOverrides, add_args: AddArgs) -> Re
                 oauth_config.http_headers,
                 oauth_config.env_http_headers,
                 &resolved_scopes,
-                oauth_client_id.as_deref(),
+                new_entry.oauth.as_ref(),
                 client_registration,
                 oauth_resource.as_deref(),
                 config.mcp_oauth_callback_port,
@@ -512,6 +492,7 @@ async fn run_add(config_overrides: &CliConfigOverrides, add_args: AddArgs) -> Re
                     .or(config.mcp_oauth_callback_url.as_deref()),
                 config.mcp_oauth_callback_url.as_deref(),
                 http_client,
+                McpLoginMode::Browser,
             )
             .await?;
             println!("Successfully logged in.");
@@ -535,19 +516,11 @@ async fn run_remove(config_overrides: &CliConfigOverrides, remove_args: RemoveAr
     validate_server_name(&name)?;
 
     let codex_home = find_codex_home().context("failed to resolve CODEX_HOME")?;
-    let mut servers = load_global_mcp_servers(&codex_home)
+    let removed = ConfigEditsBuilder::new(&codex_home)
+        .remove_mcp_server(&name)
+        .apply_and_report_change()
         .await
-        .with_context(|| format!("failed to load MCP servers from {}", codex_home.display()))?;
-
-    let removed = servers.remove(&name).is_some();
-
-    if removed {
-        ConfigEditsBuilder::new(&codex_home)
-            .replace_mcp_servers(&servers)
-            .apply()
-            .await
-            .with_context(|| format!("failed to write MCP servers to {}", codex_home.display()))?;
-    }
+        .with_context(|| format!("failed to write MCP servers to {}", codex_home.display()))?;
 
     if removed {
         println!("Removed global MCP server '{name}'.");
@@ -561,17 +534,19 @@ async fn run_remove(config_overrides: &CliConfigOverrides, remove_args: RemoveAr
 async fn load_mcp_manager(config: &Config) -> Result<McpManager> {
     let plugins_manager = Arc::new(plugins_manager_for_config(
         config,
-        load_cli_auth_manager(config).await?,
+        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ true).await?,
     ));
     Ok(McpManager::new(plugins_manager))
 }
 
 async fn run_login(config: &Config, login_args: LoginArgs) -> Result<()> {
+    codex_rmcp_client::ensure_oauth_storage_enabled(config.mcp_oauth_credentials_store_mode)?;
     let mcp_manager = load_mcp_manager(config).await?;
     let mcp_servers = mcp_manager.configured_servers(config).await;
 
     let LoginArgs {
         name,
+        no_browser,
         scopes,
         oauth_client_registration,
     } = login_args;
@@ -582,6 +557,12 @@ async fn run_login(config: &Config, login_args: LoginArgs) -> Result<()> {
     let Some(server) = mcp_servers.get(&name) else {
         bail!("No MCP server named '{name}' found.");
     };
+
+    if matches!(server.auth, codex_config::types::McpServerAuth::EmaAuth) {
+        bail!(
+            "Enterprise MCP authorization is managed by Codex account sign-in. Open Codex to sign in."
+        );
+    }
 
     let (url, http_headers, env_http_headers) = match &server.transport {
         McpServerTransportConfig::StreamableHttp {
@@ -626,13 +607,18 @@ async fn run_login(config: &Config, login_args: LoginArgs) -> Result<()> {
         http_headers,
         env_http_headers,
         &resolved_scopes,
-        server.oauth_client_id(),
+        server.oauth.as_ref(),
         client_registration,
         server.oauth_resource.as_deref(),
         server.oauth_callback_port(config.mcp_oauth_callback_port),
         callback_url.as_deref(),
         config.mcp_oauth_callback_url.as_deref(),
         http_client,
+        if no_browser {
+            McpLoginMode::PasteCallback
+        } else {
+            McpLoginMode::Browser
+        },
     )
     .await?;
     println!("Successfully logged in to MCP server '{name}'.");
@@ -648,6 +634,44 @@ async fn run_logout(config: &Config, logout_args: LogoutArgs) -> Result<()> {
     let server = mcp_servers
         .get(&name)
         .ok_or_else(|| anyhow!("No MCP server named '{name}' found in configuration."))?;
+
+    if config.mcp_oauth_credentials_store_mode == OAuthCredentialsStoreMode::Disabled {
+        println!(
+            "Skipped deleting OAuth credentials for '{name}' because local MCP OAuth storage is disabled."
+        );
+        return Ok(());
+    }
+
+    if matches!(server.auth, McpServerAuth::EmaAuth) {
+        let auth_manager =
+            AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ true).await?;
+        let auth = auth_manager.auth().await;
+        let scope = ema_auth_scope(auth.as_ref())
+            .context("Sign in to your Codex account before removing enterprise authorization")?;
+        // Cleanup must remain available even when this server is no longer eligible
+        // for EMA (for example, after disabling the feature or changing its transport).
+        let profile = config
+            .mcp_enterprise_managed_auth
+            .as_ref()
+            .context("EMA logout requires a trusted enterprise IdP profile")?;
+        let idp = &profile.idp;
+        let credential_name = idp.credential_name(&scope);
+        match delete_enterprise_oauth_tokens(
+            &credential_name,
+            &idp.issuer,
+            config.mcp_oauth_credentials_store_mode,
+            config.auth_keyring_backend_kind(),
+        )
+        .await
+        {
+            Ok(true) => println!(
+                "Removed the shared enterprise authorization used by EMA MCP servers (selected via '{name}')."
+            ),
+            Ok(false) => println!("No shared enterprise authorization is stored."),
+            Err(_) => return Err(anyhow!("failed to delete enterprise authorization")),
+        }
+        return Ok(());
+    }
 
     let url = match &server.transport {
         McpServerTransportConfig::StreamableHttp { url, .. } => url.clone(),
@@ -677,7 +701,10 @@ async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
         AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ true).await?;
     let auth = auth_manager.auth().await;
     let mcp_servers = mcp_manager.configured_servers(config).await;
-    let effective_mcp_servers = mcp_manager.effective_servers(config, auth.as_ref()).await;
+    let runtime_config = mcp_manager
+        .runtime_config(McpServerContributionContext::global(config))
+        .await;
+    let effective_mcp_servers = codex_mcp::effective_mcp_servers(&runtime_config, auth.as_ref());
 
     let mut entries: Vec<_> = mcp_servers.iter().collect();
     entries.sort_by_key(|(name, _)| *name);
@@ -690,13 +717,23 @@ async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
         config.cwd.to_path_buf(),
     );
     let auth_statuses = compute_auth_statuses(
-        effective_mcp_servers.iter(),
+        mcp_servers.keys().filter_map(|name| {
+            runtime_config
+                .mcp_server_catalog
+                .resolve_server_name(name)
+                .and_then(|key| effective_mcp_servers.get_key_value(key))
+        }),
         config.mcp_oauth_credentials_store_mode,
         config.auth_keyring_backend_kind(),
         auth.as_ref(),
+        Some(&auth_manager),
+        &runtime_config.ema_state,
         &runtime_context,
     )
-    .await;
+    .await
+    .into_iter()
+    .map(|(key, status)| (key.name().to_owned(), status))
+    .collect::<HashMap<_, _>>();
 
     if list_args.json {
         let json_entries: Vec<_> = entries
@@ -706,40 +743,7 @@ async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
                     .get(name.as_str())
                     .map(|entry| McpAuthStatus::from(entry.auth_state))
                     .unwrap_or(McpAuthStatus::Unsupported);
-                let transport = match &cfg.transport {
-                    McpServerTransportConfig::Stdio {
-                        command,
-                        args,
-                        env,
-                        env_vars,
-                        cwd,
-                    } => serde_json::json!({
-                        "type": "stdio",
-                        "command": command,
-                        "args": args,
-                        "env": env,
-                        "env_vars": env_vars,
-                        "cwd": cwd,
-                    }),
-                    McpServerTransportConfig::StreamableHttp {
-                        url,
-                        bearer_token_env_var,
-                        http_headers,
-                        env_http_headers,
-                        http_headers_helper,
-                    } => {
-                        serde_json::json!({
-                            "type": "streamable_http",
-                            "url": url,
-                            "bearer_token_env_var": bearer_token_env_var,
-                            "http_headers": http_headers,
-                            "env_http_headers": env_http_headers,
-                            "http_headers_helper": http_headers_helper
-                                .as_ref()
-                                .map(|_| "<redacted>"),
-                        })
-                    }
-                };
+                let transport = transport_json(&cfg.transport);
 
                 serde_json::json!({
                     "name": name,
@@ -936,6 +940,52 @@ async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
     Ok(())
 }
 
+fn helper_env_names(helper: Option<&codex_config::McpHttpHeadersHelper>) -> Vec<&str> {
+    helper
+        .and_then(|helper| helper.env_vars.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .map(codex_config::McpServerEnvVar::name)
+        .collect()
+}
+
+fn transport_json(transport: &McpServerTransportConfig) -> serde_json::Value {
+    match transport {
+        McpServerTransportConfig::Stdio {
+            command,
+            args,
+            env,
+            env_vars,
+            cwd,
+        } => serde_json::json!({
+            "type": "stdio",
+            "command": command,
+            "args": args,
+            "env": env,
+            "env_vars": env_vars,
+            "cwd": cwd,
+        }),
+        McpServerTransportConfig::StreamableHttp {
+            url,
+            bearer_token_env_var,
+            http_headers,
+            env_http_headers,
+            http_headers_helper,
+            ..
+        } => serde_json::json!({
+            "type": "streamable_http",
+            "url": url,
+            "bearer_token_env_var": bearer_token_env_var,
+            "http_headers": http_headers,
+            "env_http_headers": env_http_headers,
+            "http_headers_helper_env_vars": helper_env_names(http_headers_helper.as_ref()),
+            "http_headers_helper": http_headers_helper
+                .as_ref()
+                .map(|_| "<redacted>"),
+        }),
+    }
+}
+
 async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
     let mcp_manager = load_mcp_manager(config).await?;
     let mcp_servers = mcp_manager.configured_servers(config).await;
@@ -945,38 +995,7 @@ async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
     };
 
     if get_args.json {
-        let transport = match &server.transport {
-            McpServerTransportConfig::Stdio {
-                command,
-                args,
-                env,
-                env_vars,
-                cwd,
-            } => serde_json::json!({
-                "type": "stdio",
-                "command": command,
-                "args": args,
-                "env": env,
-                "env_vars": env_vars,
-                "cwd": cwd,
-            }),
-            McpServerTransportConfig::StreamableHttp {
-                url,
-                bearer_token_env_var,
-                http_headers,
-                env_http_headers,
-                http_headers_helper,
-            } => serde_json::json!({
-                "type": "streamable_http",
-                "url": url,
-                "bearer_token_env_var": bearer_token_env_var,
-                "http_headers": http_headers,
-                "env_http_headers": env_http_headers,
-                "http_headers_helper": http_headers_helper
-                    .as_ref()
-                    .map(|_| "<redacted>"),
-            }),
-        };
+        let transport = transport_json(&server.transport);
         let output = serde_json::to_string_pretty(&serde_json::json!({
             "name": get_args.name,
             "enabled": server.enabled,
@@ -1052,6 +1071,7 @@ async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
             http_headers,
             env_http_headers,
             http_headers_helper,
+            ..
         } => {
             println!("  transport: streamable_http");
             println!("  url: {url}");
@@ -1085,6 +1105,17 @@ async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
             println!("  env_http_headers: {env_headers_display}");
             let helper_display = http_headers_helper.as_ref().map_or("-", |_| "<redacted>");
             println!("  http_headers_helper: {helper_display}");
+            if let Some(helper) = http_headers_helper {
+                let names = helper_env_names(Some(helper));
+                println!(
+                    "  http_headers_helper_env_vars: {}",
+                    if names.is_empty() {
+                        "-".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                );
+            }
         }
     }
     if let Some(timeout) = server.startup_timeout_sec {
@@ -1102,7 +1133,23 @@ async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
         };
         println!("  default_tools_approval_mode: {approval_mode}");
     }
-    println!("  remove: codex mcp remove {}", get_args.name);
+    if let Some(layer) = config.config_layer_stack.get_active_user_layer()
+        && let ConfigLayerSource::User {
+            file,
+            profile: Some(_),
+        } = &layer.name
+        && !layer.is_disabled()
+        && layer
+            .config
+            .get("mcp_servers")
+            .and_then(|servers| servers.get(&get_args.name))
+            .is_some()
+    {
+        println!("  profile settings: {}", file.as_path().display());
+        println!("  removal scope: `codex mcp remove` only edits the global config.");
+    } else {
+        println!("  remove: codex mcp remove {}", get_args.name);
+    }
 
     Ok(())
 }

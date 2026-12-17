@@ -2,9 +2,18 @@ use std::io::Cursor;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use codex_attachment_store::AttachmentStoreError;
+use codex_attachment_store::AttachmentStoreErrorKind;
+use codex_attachment_store::InlineAttachmentStore;
+use codex_attachment_store::IsResolvableFuture;
+use codex_attachment_store::ResolveFuture;
+use codex_attachment_store::ResolveRequest;
+use codex_attachment_store::UploadFuture;
+use codex_history::RolloutItem;
 use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputPayload;
+use codex_protocol::models::ImageReference;
 use codex_protocol::models::InternalChatMessageMetadataPassthrough;
 use codex_utils_image::data_url_from_bytes;
 use image::DynamicImage;
@@ -13,8 +22,74 @@ use image::ImageBuffer;
 use image::ImageFormat;
 use image::Rgba;
 use pretty_assertions::assert_eq;
+use serde_json::from_value;
+use serde_json::json;
 
 use super::*;
+
+async fn prepare_response_items(
+    thread_id: &str,
+    ephemeral: bool,
+    items: &mut Vec<ResponseItem>,
+    mode: ImagePreparationMode,
+    resize_notice_mode: ImageResizeNoticeMode,
+    image_store: &dyn AttachmentStore,
+) -> Vec<ImagePreparationMetadata> {
+    let mut envelopes = items.drain(..).map(ResponseItemEnvelope::new).collect();
+    let metadata = super::prepare_response_items(
+        thread_id,
+        ephemeral,
+        &mut envelopes,
+        mode,
+        resize_notice_mode,
+        image_store,
+    )
+    .await;
+    items.extend(envelopes.into_iter().map(ResponseItemEnvelope::into_item));
+    metadata
+}
+
+pub(crate) struct FailingAttachmentStore;
+
+impl AttachmentStore for FailingAttachmentStore {
+    fn is_resolvable<'a>(&'a self, _file_id: &'a str) -> IsResolvableFuture<'a> {
+        Box::pin(async { false })
+    }
+
+    fn upload(&self, _request: UploadRequest) -> UploadFuture<'_> {
+        panic!("expected a prepared image upload")
+    }
+
+    fn upload_prepared_image(
+        &self,
+        request: UploadRequest,
+        info: PreparedImageInfo,
+    ) -> UploadFuture<'_> {
+        let UploadContent::Image { data, .. } = request.content else {
+            panic!("expected image bytes");
+        };
+        assert_eq!(
+            (info.width, info.height),
+            image::load_from_memory(&data).unwrap().dimensions()
+        );
+        Box::pin(async {
+            Err(AttachmentStoreError::new(
+                AttachmentStoreErrorKind::Backend,
+                "upload failed",
+            ))
+        })
+    }
+
+    fn resolve<'a>(&'a self, request: ResolveRequest<'a>) -> ResolveFuture<'a> {
+        let file_id = request.file_id;
+        Box::pin(async move {
+            Err(AttachmentStoreError::new(
+                AttachmentStoreErrorKind::NotFound,
+                format!("attachment `{file_id}` was not found"),
+            ))
+        })
+    }
+}
 
 fn png_data_url(width: u32, height: u32) -> (String, Vec<u8>) {
     let image = ImageBuffer::from_pixel(width, height, Rgba([10u8, 20, 30, 255]));
@@ -33,19 +108,80 @@ fn decoded_image(image_url: &str) -> (Vec<u8>, DynamicImage) {
     (bytes, image)
 }
 
-#[test]
-fn preparation_preserves_small_image_bytes_and_replaces_remote_urls() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_regenerates_the_recorded_jpeg_from_its_original() {
+    let pixels = image::RgbImage::from_fn(81, 57, |x, y| {
+        image::Rgb([(19 * x + y) as u8, (11 * y + x) as u8, (x * y) as u8])
+    });
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(pixels)
+        .write_to(&mut bytes, ImageFormat::Jpeg)
+        .expect("encode original JPEG");
+    let source = data_url_from_bytes("image/jpeg", &bytes.into_inner());
+    let message = ResponseItem::Message {
+        status: None,
+        encrypted_content: None,
+        id: None,
+        role: "user".to_string(),
+        content: vec![ContentItem::InputImage {
+            image: ImageReference::Inline {
+                image_url: source.into(),
+            },
+            detail: Some(ImageDetail::High),
+        }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let mut items = vec![ResponseItemEnvelope::new(message)];
+    let prepare = async |items: &mut Vec<ResponseItemEnvelope>, replay| {
+        super::prepare_response_items(
+            "image-preparation-thread",
+            /*ephemeral*/ false,
+            items,
+            ImagePreparationMode {
+                decoder: PromptImageDecoder::Sanitizer,
+                replay,
+                ..Default::default()
+            },
+            ImageResizeNoticeMode::Disabled,
+            &InlineAttachmentStore,
+        )
+        .await;
+    };
+    prepare(&mut items, /*replay*/ false).await;
+    let recorded = items.pop().expect("prepared item");
+    assert!(recorded.metadata.is_some());
+    let json =
+        serde_json::to_string(&RolloutItem::ResponseItem(recorded.clone())).expect("persist item");
+    let RolloutItem::ResponseItem(reloaded) =
+        serde_json::from_str(&json).expect("read persisted item")
+    else {
+        panic!("expected persisted response item");
+    };
+    let mut replayed = vec![reloaded];
+    prepare(&mut replayed, /*replay*/ true).await;
+    assert_eq!(replayed, vec![recorded]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preparation_preserves_small_image_bytes_and_replaces_remote_urls() {
     let (data_url, original_bytes) = png_data_url(/*width*/ 64, /*height*/ 32);
     let mut items = vec![ResponseItem::Message {
+        status: None,
+        encrypted_content: None,
         id: None,
         role: "user".to_string(),
         content: vec![
             ContentItem::InputImage {
-                image_url: data_url,
+                image: ImageReference::Inline {
+                    image_url: Arc::from(data_url),
+                },
                 detail: Some(ImageDetail::High),
             },
             ContentItem::InputImage {
-                image_url: "https://example.com/image.png".to_string(),
+                image: ImageReference::Inline {
+                    image_url: Arc::from("https://example.com/image.png"),
+                },
                 detail: Some(ImageDetail::Low),
             },
         ],
@@ -53,10 +189,14 @@ fn preparation_preserves_small_image_bytes_and_replaces_remote_urls() {
         internal_chat_message_metadata_passthrough: None,
     }];
     items.push(ResponseItem::Message {
+        status: None,
+        encrypted_content: None,
         id: None,
         role: "developer".to_string(),
         content: vec![ContentItem::InputImage {
-            image_url: "https://example.com/developer-image.png".to_string(),
+            image: ImageReference::Inline {
+                image_url: Arc::from("https://example.com/developer-image.png"),
+            },
             detail: Some(ImageDetail::High),
         }],
         phase: None,
@@ -64,16 +204,23 @@ fn preparation_preserves_small_image_bytes_and_replaces_remote_urls() {
     });
 
     prepare_response_items(
+        "image-preparation-thread",
+        /*ephemeral*/ false,
         &mut items,
-        ImagePreparationMode::DetailBased,
+        ImagePreparationMode::default(),
         ImageResizeNoticeMode::Disabled,
-    );
+        &InlineAttachmentStore,
+    )
+    .await;
 
     let ResponseItem::Message { content, .. } = &items[0] else {
         panic!("expected message");
     };
     let [
-        ContentItem::InputImage { image_url, .. },
+        ContentItem::InputImage {
+            image: ImageReference::Inline { image_url },
+            ..
+        },
         ContentItem::InputText { text },
     ] = content.as_slice()
     else {
@@ -84,6 +231,8 @@ fn preparation_preserves_small_image_bytes_and_replaces_remote_urls() {
     assert_eq!(
         &items[1],
         &ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
             id: None,
             role: "developer".to_string(),
             content: vec![ContentItem::InputText {
@@ -95,6 +244,7 @@ fn preparation_preserves_small_image_bytes_and_replaces_remote_urls() {
                     content_item_kinds: Some(vec![ContentItemKind(
                         "images.preparation_error".to_string()
                     )]),
+                    content_item_metadata: from_value(json!([{"harness_injected": true}])).unwrap(),
                     ..Default::default()
                 }
             ),
@@ -102,54 +252,72 @@ fn preparation_preserves_small_image_bytes_and_replaces_remote_urls() {
     );
 }
 
-#[test]
-fn detail_policies_apply_the_expected_budgets() {
-    for (detail, effective_detail, input_dimensions, expected_dimensions) in [
-        (
-            Some(ImageDetail::High),
-            ImageDetailSetting::High,
-            (2048, 2048),
-            (1600, 1600),
-        ),
-        (
-            Some(ImageDetail::Original),
-            ImageDetailSetting::Original,
-            (6401, 100),
-            (6000, 94),
-        ),
-        (
-            Some(ImageDetail::Original),
-            ImageDetailSetting::Original,
-            (3201, 3201),
-            (3200, 3200),
-        ),
-        (
-            Some(ImageDetail::Auto),
-            ImageDetailSetting::High,
-            (2048, 2048),
-            (1600, 1600),
-        ),
-        (None, ImageDetailSetting::High, (2048, 2048), (1600, 1600)),
-    ] {
-        let (image_url, _) = png_data_url(input_dimensions.0, input_dimensions.1);
+#[test_case::test_case(
+    &[Some(ImageDetail::High), Some(ImageDetail::Auto), None],
+    ImageDetailSetting::High,
+    (2048, 2048),
+    (1600, 1600);
+    "high"
+)]
+#[test_case::test_case(
+    &[Some(ImageDetail::Original)],
+    ImageDetailSetting::Original,
+    (6401, 100),
+    (6000, 94);
+    "original_edge_limit"
+)]
+#[test_case::test_case(
+    &[Some(ImageDetail::Original)],
+    ImageDetailSetting::Original,
+    (3201, 3201),
+    (3200, 3200);
+    "original_patch_limit"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detail_policies_apply_the_expected_budgets(
+    details: &[Option<ImageDetail>],
+    effective_detail: ImageDetailSetting,
+    input_dimensions: (u32, u32),
+    expected_dimensions: (u32, u32),
+) {
+    let (image_url, _) = png_data_url(input_dimensions.0, input_dimensions.1);
+    let image_url: Arc<str> = image_url.into();
+    for &detail in details {
         let mut items = vec![ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
             id: None,
             role: "user".to_string(),
-            content: vec![ContentItem::InputImage { image_url, detail }],
+            content: vec![ContentItem::InputImage {
+                image: ImageReference::Inline {
+                    image_url: Arc::clone(&image_url),
+                },
+                detail,
+            }],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
         }];
 
         let metadata = prepare_response_items(
+            "image-preparation-thread",
+            /*ephemeral*/ false,
             &mut items,
-            ImagePreparationMode::DetailBased,
+            ImagePreparationMode::default(),
             ImageResizeNoticeMode::Disabled,
-        );
+            &InlineAttachmentStore,
+        )
+        .await;
 
         let ResponseItem::Message { content, .. } = &items[0] else {
             panic!("expected message");
         };
-        let [ContentItem::InputImage { image_url, .. }] = content.as_slice() else {
+        let [
+            ContentItem::InputImage {
+                image: ImageReference::Inline { image_url },
+                ..
+            },
+        ] = content.as_slice()
+        else {
             panic!("expected image");
         };
         assert_eq!(decoded_image(image_url).1.dimensions(), expected_dimensions);
@@ -168,8 +336,8 @@ fn detail_policies_apply_the_expected_budgets() {
     }
 }
 
-#[test]
-fn preparation_reports_tool_output_item_id() {
+#[tokio::test(flavor = "multi_thread")]
+async fn preparation_reports_tool_output_item_id() {
     let call_id = "call-image";
     let (image_url, _) = png_data_url(/*width*/ 64, /*height*/ 32);
     let mut items = vec![ResponseItem::FunctionCallOutput {
@@ -179,17 +347,23 @@ fn preparation_reports_tool_output_item_id() {
         namespace: None,
         output: FunctionCallOutputPayload::from_content_items(vec![
             FunctionCallOutputContentItem::InputImage {
-                image_url,
+                image: ImageReference::Inline {
+                    image_url: Arc::from(image_url),
+                },
                 detail: Some(ImageDetail::High),
             },
         ]),
         internal_chat_message_metadata_passthrough: None,
     }];
     let metadata = prepare_response_items(
+        "image-preparation-thread",
+        /*ephemeral*/ false,
         &mut items,
-        ImagePreparationMode::DetailBased,
+        ImagePreparationMode::default(),
         ImageResizeNoticeMode::Disabled,
-    );
+        &InlineAttachmentStore,
+    )
+    .await;
 
     assert_eq!(
         metadata,
@@ -205,25 +379,83 @@ fn preparation_reports_tool_output_item_id() {
     );
 }
 
-#[test]
-fn resize_notices_preserve_original_image_positions_and_skip_failed_images() {
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_failure_keeps_resized_image_inline() {
+    let (image_url, _) = png_data_url(/*width*/ 2048, /*height*/ 2048);
+    let mut items = vec![ResponseItem::Message {
+        status: None,
+        encrypted_content: None,
+        id: None,
+        role: "user".to_string(),
+        content: vec![ContentItem::InputImage {
+            image: ImageReference::Inline {
+                image_url: Arc::from(image_url),
+            },
+            detail: Some(ImageDetail::High),
+        }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    }];
+
+    prepare_response_items(
+        "image-preparation-thread",
+        /*ephemeral*/ false,
+        &mut items,
+        ImagePreparationMode::default(),
+        ImageResizeNoticeMode::Disabled,
+        &FailingAttachmentStore,
+    )
+    .await;
+
+    let ResponseItem::Message { content, .. } = &items[0] else {
+        panic!("expected message");
+    };
+    let [
+        ContentItem::InputImage {
+            image: ImageReference::Inline { image_url },
+            ..
+        },
+    ] = content.as_slice()
+    else {
+        panic!("expected inline image");
+    };
+    assert_eq!(decoded_image(image_url).1.dimensions(), (1600, 1600));
+}
+
+/// File-backed images retain their sequence positions even though preparation skips them.
+#[tokio::test(flavor = "multi_thread")]
+async fn resize_notices_count_file_backed_images_and_skip_failed_images() {
     let (large_image_url, _) = png_data_url(/*width*/ 2048, /*height*/ 2048);
     let (small_image_url, _) = png_data_url(/*width*/ 64, /*height*/ 32);
     let mut items = vec![
         ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
             id: None,
             role: "user".to_string(),
             content: vec![
                 ContentItem::InputImage {
-                    image_url: small_image_url,
+                    image: ImageReference::File {
+                        file_id: "file_message".to_string(),
+                    },
                     detail: Some(ImageDetail::High),
                 },
                 ContentItem::InputImage {
-                    image_url: "data:image/png;base64,%%%".to_string(),
+                    image: ImageReference::Inline {
+                        image_url: Arc::from(small_image_url),
+                    },
                     detail: Some(ImageDetail::High),
                 },
                 ContentItem::InputImage {
-                    image_url: large_image_url.clone(),
+                    image: ImageReference::Inline {
+                        image_url: Arc::from("data:image/png;base64,%%%"),
+                    },
+                    detail: Some(ImageDetail::High),
+                },
+                ContentItem::InputImage {
+                    image: ImageReference::Inline {
+                        image_url: Arc::from(large_image_url.as_str()),
+                    },
                     detail: Some(ImageDetail::High),
                 },
             ],
@@ -231,6 +463,7 @@ fn resize_notices_preserve_original_image_positions_and_skip_failed_images() {
             internal_chat_message_metadata_passthrough: Some(
                 InternalChatMessageMetadataPassthrough {
                     content_item_kinds: Some(vec![
+                        ContentItemKind("user.image".to_string()),
                         ContentItemKind("user.image".to_string()),
                         ContentItemKind("user.image".to_string()),
                         ContentItemKind("user.image".to_string()),
@@ -246,11 +479,21 @@ fn resize_notices_preserve_original_image_positions_and_skip_failed_images() {
             namespace: None,
             output: FunctionCallOutputPayload::from_content_items(vec![
                 FunctionCallOutputContentItem::InputImage {
-                    image_url: "data:image/png;base64,%%%".to_string(),
+                    image: ImageReference::File {
+                        file_id: "file_tool".to_string(),
+                    },
                     detail: Some(ImageDetail::High),
                 },
                 FunctionCallOutputContentItem::InputImage {
-                    image_url: large_image_url,
+                    image: ImageReference::Inline {
+                        image_url: Arc::from("data:image/png;base64,%%%"),
+                    },
+                    detail: Some(ImageDetail::High),
+                },
+                FunctionCallOutputContentItem::InputImage {
+                    image: ImageReference::Inline {
+                        image_url: Arc::from(large_image_url),
+                    },
                     detail: Some(ImageDetail::High),
                 },
             ]),
@@ -259,13 +502,17 @@ fn resize_notices_preserve_original_image_positions_and_skip_failed_images() {
     ];
 
     prepare_response_items(
+        "image-preparation-thread",
+        /*ephemeral*/ false,
         &mut items,
-        ImagePreparationMode::DetailBased,
+        ImagePreparationMode::default(),
         ImageResizeNoticeMode::Enabled,
-    );
+        &InlineAttachmentStore,
+    )
+    .await;
     let expected_user_notice = concat!(
         "<image_resize_notice>\n",
-        "Image 3 of 3 in the preceding user message was resized from 2048x2048 to 1600x1600 pixels.\n",
+        "Image 4 of 4 in the preceding user message was resized from 2048x2048 to 1600x1600 pixels.\n",
         "</image_resize_notice>"
     );
 
@@ -282,28 +529,42 @@ fn resize_notices_preserve_original_image_positions_and_skip_failed_images() {
         &Some(InternalChatMessageMetadataPassthrough {
             content_item_kinds: Some(vec![
                 ContentItemKind("user.image".to_string()),
+                ContentItemKind("user.image".to_string()),
                 ContentItemKind("images.preparation_error".to_string()),
                 ContentItemKind("user.image".to_string()),
             ]),
+            content_item_metadata: from_value(json!([{}, {}, {"harness_injected": true}, {}]))
+                .unwrap(),
             ..Default::default()
         }),
     );
     let [
         ContentItem::InputImage {
-            image_url: small_message_image_url,
+            image: ImageReference::File { file_id },
+            ..
+        },
+        ContentItem::InputImage {
+            image:
+                ImageReference::Inline {
+                    image_url: small_message_image_url,
+                },
             ..
         },
         ContentItem::InputText {
             text: failed_message_image,
         },
         ContentItem::InputImage {
-            image_url: resized_message_image_url,
+            image:
+                ImageReference::Inline {
+                    image_url: resized_message_image_url,
+                },
             ..
         },
     ] = content.as_slice()
     else {
-        panic!("expected unchanged image, failed image placeholder, and resized image");
+        panic!("expected file image, unchanged image, failed image placeholder, and resized image");
     };
+    assert_eq!(file_id, "file_message");
     assert_eq!(
         decoded_image(small_message_image_url).1.dimensions(),
         (64, 32)
@@ -317,6 +578,8 @@ fn resize_notices_preserve_original_image_positions_and_skip_failed_images() {
     assert_eq!(
         &items[1],
         &ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
             id: None,
             role: "developer".to_string(),
             content: vec![ContentItem::InputText {
@@ -328,6 +591,7 @@ fn resize_notices_preserve_original_image_positions_and_skip_failed_images() {
                     content_item_kinds: Some(vec![ContentItemKind(
                         "images.resize_notice".to_string()
                     )]),
+                    content_item_metadata: from_value(json!([{"harness_injected": true}])).unwrap(),
                     ..Default::default()
                 },
             ),
@@ -338,17 +602,25 @@ fn resize_notices_preserve_original_image_positions_and_skip_failed_images() {
         panic!("expected function call output");
     };
     let [
+        FunctionCallOutputContentItem::InputImage {
+            image: ImageReference::File { file_id },
+            ..
+        },
         FunctionCallOutputContentItem::InputText {
             text: failed_tool_image,
         },
         FunctionCallOutputContentItem::InputImage {
-            image_url: resized_tool_image_url,
+            image:
+                ImageReference::Inline {
+                    image_url: resized_tool_image_url,
+                },
             ..
         },
     ] = output.content_items().expect("tool output content items")
     else {
-        panic!("expected failed image placeholder and resized image in the tool output");
+        panic!("expected file image, failed image placeholder, and resized image in tool output");
     };
+    assert_eq!(file_id, "file_tool");
     assert_eq!(failed_tool_image, IMAGE_PROCESSING_ERROR_PLACEHOLDER);
     assert_eq!(
         decoded_image(resized_tool_image_url).1.dimensions(),
@@ -357,12 +629,14 @@ fn resize_notices_preserve_original_image_positions_and_skip_failed_images() {
     assert_eq!(
         &items[3],
         &ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
             id: None,
             role: "developer".to_string(),
             content: vec![ContentItem::InputText {
                 text: concat!(
                     "<image_resize_notice>\n",
-                    "Image 2 of 2 in the preceding tool output was resized from 2048x2048 to 1600x1600 pixels.\n",
+                    "Image 3 of 3 in the preceding tool output was resized from 2048x2048 to 1600x1600 pixels.\n",
                     "</image_resize_notice>"
                 )
                 .to_string(),
@@ -373,6 +647,7 @@ fn resize_notices_preserve_original_image_positions_and_skip_failed_images() {
                     content_item_kinds: Some(vec![ContentItemKind(
                         "images.resize_notice".to_string()
                     )]),
+                    content_item_metadata: from_value(json!([{"harness_injected": true}])).unwrap(),
                     ..Default::default()
                 },
             ),
@@ -380,8 +655,8 @@ fn resize_notices_preserve_original_image_positions_and_skip_failed_images() {
     );
 }
 
-#[test]
-fn preparation_replaces_only_failed_tool_images_and_preserves_metadata() {
+#[tokio::test(flavor = "multi_thread")]
+async fn preparation_replaces_only_failed_tool_images_and_preserves_metadata() {
     let (valid_image_url, _) = png_data_url(/*width*/ 64, /*height*/ 32);
     let expected_valid_image_url = valid_image_url.clone();
     let mut items = vec![ResponseItem::CustomToolCallOutput {
@@ -394,19 +669,27 @@ fn preparation_replaces_only_failed_tool_images_and_preserves_metadata() {
                     text: "before".to_string(),
                 },
                 FunctionCallOutputContentItem::InputImage {
-                    image_url: "data:image/png;base64,%%%".to_string(),
+                    image: ImageReference::Inline {
+                        image_url: Arc::from("data:image/png;base64,%%%"),
+                    },
                     detail: Some(ImageDetail::High),
                 },
                 FunctionCallOutputContentItem::InputImage {
-                    image_url: data_url_from_bytes("image/png", b"not an image"),
+                    image: ImageReference::Inline {
+                        image_url: Arc::from(data_url_from_bytes("image/png", b"not an image")),
+                    },
                     detail: Some(ImageDetail::High),
                 },
                 FunctionCallOutputContentItem::InputImage {
-                    image_url: valid_image_url.clone(),
+                    image: ImageReference::Inline {
+                        image_url: Arc::from(valid_image_url.as_str()),
+                    },
                     detail: Some(ImageDetail::Low),
                 },
                 FunctionCallOutputContentItem::InputImage {
-                    image_url: valid_image_url,
+                    image: ImageReference::Inline {
+                        image_url: Arc::from(valid_image_url),
+                    },
                     detail: Some(ImageDetail::High),
                 },
             ]),
@@ -416,10 +699,14 @@ fn preparation_replaces_only_failed_tool_images_and_preserves_metadata() {
     }];
 
     prepare_response_items(
+        "image-preparation-thread",
+        /*ephemeral*/ false,
         &mut items,
-        ImagePreparationMode::DetailBased,
+        ImagePreparationMode::default(),
         ImageResizeNoticeMode::Disabled,
-    );
+        &InlineAttachmentStore,
+    )
+    .await;
 
     assert_eq!(
         items,
@@ -442,7 +729,9 @@ fn preparation_replaces_only_failed_tool_images_and_preserves_metadata() {
                         text: UNSUPPORTED_LOW_DETAIL_PLACEHOLDER.to_string(),
                     },
                     FunctionCallOutputContentItem::InputImage {
-                        image_url: expected_valid_image_url,
+                        image: ImageReference::Inline {
+                            image_url: Arc::from(expected_valid_image_url)
+                        },
                         detail: Some(ImageDetail::High),
                     },
                 ]),

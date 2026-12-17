@@ -12,6 +12,8 @@
 //! 4. Completed runs only persist when they have user-facing output or a non-success status.
 use super::HistoryCell;
 use super::plain_lines;
+use crate::status_indicator_widget::fmt_elapsed_compact;
+use codex_ansi_escape::ansi_escape;
 use codex_app_server_protocol::HookOutputEntry;
 use codex_app_server_protocol::HookOutputEntryKind;
 use codex_app_server_protocol::HookRunStatus;
@@ -60,6 +62,7 @@ enum HookRunState {
     },
     /// A run that survived the reveal delay and is currently shown as running.
     VisibleRunning {
+        started_at: Instant,
         /// First instant the run was actually rendered, used by quiet-success linger.
         visible_since: Instant,
     },
@@ -132,30 +135,35 @@ impl HookCell {
     /// Describes revealed hooks without implying per-handler completion progress.
     /// Synchronous completions can arrive together after the whole batch finishes.
     pub(crate) fn running_status_summary(&self) -> Option<String> {
-        let mut messages = self
-            .runs
-            .iter()
-            .filter(|run| matches!(run.state, HookRunState::VisibleRunning { .. }))
-            .map(|run| {
-                run.status_message
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|message| !message.is_empty())
-            })
-            .peekable();
-        let message = messages.next()?;
-        let multiple = messages.peek().is_some();
-        Some(
-            if let Some(message) = message
-                && messages.all(|other| other == Some(message))
-            {
-                message.to_string()
-            } else if multiple {
-                "Running hooks".to_string()
-            } else {
-                "Running hook".to_string()
-            },
-        )
+        self.running_status_summary_at(Instant::now())
+    }
+
+    fn running_status_summary_at(&self, now: Instant) -> Option<String> {
+        let mut running = self.runs.iter().filter_map(|run| {
+            let HookRunState::VisibleRunning { started_at, .. } = run.state else {
+                return None;
+            };
+            let message = run
+                .status_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|message| !message.is_empty());
+            Some((started_at, message))
+        });
+        let (mut earliest, message) = running.next()?;
+        let mut label = message.unwrap_or("Running hook");
+        for (started_at, other) in running {
+            earliest = earliest.min(started_at);
+            if message.is_none() || message != other {
+                label = "Running hooks";
+            }
+        }
+        let seconds = now.duration_since(earliest).as_secs();
+        Some(if seconds >= 5 {
+            format!("{label} ({})", fmt_elapsed_compact(seconds))
+        } else {
+            label.to_string()
+        })
     }
 
     /// Advances reveal/removal timers and reports whether rendering should be refreshed.
@@ -280,11 +288,18 @@ impl HookCell {
             let system_message = entries
                 .iter()
                 .find(|entry| entry.kind == HookOutputEntryKind::Warning);
-            let mut system_message_lines = system_message.map(|entry| entry.text.split('\n'));
+            let mut system_message_lines = system_message.map(|entry| {
+                let mut lines = ansi_escape(&entry.text).lines;
+                if entry.text.ends_with('\n') {
+                    lines.push("".into());
+                }
+                lines.into_iter()
+            });
             if *status == HookRunStatus::Completed
-                && let Some(first_line) = system_message_lines.as_mut().and_then(Iterator::next)
+                && let Some(mut first_line) = system_message_lines.as_mut().and_then(Iterator::next)
             {
-                lines.push(vec!["↳ Hook · ".dim(), first_line.to_string().into()].into());
+                first_line.spans.insert(/*index*/ 0, "↳ Hook · ".dim());
+                lines.push(first_line);
             } else {
                 let header_text = match status {
                     HookRunStatus::Completed => "Hook completed",
@@ -301,16 +316,22 @@ impl HookCell {
                     ]
                     .into(),
                 );
-                if let Some(first_line) = system_message_lines.as_mut().and_then(Iterator::next) {
-                    lines.push(format!("{HOOK_OUTPUT_INDENT}└ {first_line}").into());
+                if let Some(mut first_line) = system_message_lines.as_mut().and_then(Iterator::next)
+                {
+                    first_line
+                        .spans
+                        .insert(/*index*/ 0, format!("{HOOK_OUTPUT_INDENT}└ ").into());
+                    lines.push(first_line);
                 }
             }
             if let Some(system_message_lines) = system_message_lines {
-                for line in system_message_lines {
-                    if line.is_empty() {
+                for mut line in system_message_lines {
+                    if line.spans.is_empty() {
                         lines.push("".into());
                     } else {
-                        lines.push(format!("{HOOK_OUTPUT_BODY_INDENT}{line}").into());
+                        line.spans
+                            .insert(/*index*/ 0, HOOK_OUTPUT_BODY_INDENT.into());
+                        lines.push(line);
                     }
                 }
             }
@@ -444,7 +465,10 @@ impl HookRunState {
         if now < *reveal_deadline {
             return false;
         }
-        *self = HookRunState::VisibleRunning { visible_since: now };
+        *self = HookRunState::VisibleRunning {
+            started_at: *reveal_deadline - HOOK_RUN_REVEAL_DELAY,
+            visible_since: now,
+        };
         true
     }
 
@@ -554,6 +578,29 @@ mod tests {
     }
 
     #[test]
+    fn completed_hook_system_message_renders_ansi_styles() {
+        let cell = completed_hook_cell(
+            HookEventName::UserPromptSubmit,
+            HookRunStatus::Completed,
+            vec![HookOutputEntry {
+                kind: HookOutputEntryKind::Warning,
+                text: "\x1b[1;92mStyled output\nacross lines\x1b[0m plain".to_string(),
+            }],
+        );
+
+        let lines = cell.display_lines(/*width*/ 80);
+
+        assert_eq!(
+            line_texts(&cell.raw_lines()),
+            vec![
+                "↳ Hook · Styled output".to_string(),
+                "    across lines plain".to_string(),
+            ],
+        );
+        insta::assert_debug_snapshot!("completed_hook_system_message_ansi_styles", lines);
+    }
+
+    #[test]
     fn completed_hook_with_only_context_is_quiet_on_every_tui_surface() {
         let cell = completed_hook_cell(
             HookEventName::SessionStart,
@@ -618,6 +665,16 @@ mod tests {
             }
             assert_eq!(cell.running_status_summary(), None);
         }
+
+        let mut run = hook_run_summary("slow");
+        run.status_message = None;
+        let mut cell = HookCell::new_active(run);
+        let start = cell.next_timer_deadline().unwrap() - HOOK_RUN_REVEAL_DELAY;
+        let threshold = start + Duration::from_secs(5);
+        cell.advance_time(threshold - Duration::from_millis(1));
+        let summary = |now| cell.running_status_summary_at(now).unwrap();
+        insta::assert_snapshot!(summary(threshold - Duration::from_millis(1)), @"Running hook");
+        insta::assert_snapshot!(summary(threshold), @"Running hook (5s)");
     }
 
     #[test]
@@ -684,7 +741,7 @@ mod tests {
             HookRunStatus::Completed,
             vec![HookOutputEntry {
                 kind: HookOutputEntryKind::Warning,
-                text: "Heads up\nReview generated files".to_string(),
+                text: "Heads up\n\u{301}\nReview generated files\n".to_string(),
             }],
         );
 
@@ -692,7 +749,9 @@ mod tests {
             line_texts(&cell.display_lines(/*width*/ 80)),
             vec![
                 "↳ Hook · Heads up".to_string(),
+                "    \u{301}".to_string(),
                 "    Review generated files".to_string(),
+                "".to_string(),
             ]
         );
     }
@@ -730,7 +789,7 @@ mod tests {
             handler_type: codex_app_server_protocol::HookHandlerType::Command,
             execution_mode: codex_app_server_protocol::HookExecutionMode::Sync,
             scope: codex_app_server_protocol::HookScope::Turn,
-            source_path: test_path_buf("/tmp/hooks.json").abs(),
+            source_path: test_path_buf("/tmp/hooks.json").abs().into(),
             source: codex_app_server_protocol::HookSource::User,
             display_order: 0,
             status: HookRunStatus::Running,

@@ -8,23 +8,33 @@ checksum and checked using object metadata before the run succeeds. The
 versioned prefix includes every release asset plus installer-facing
 ``release.json`` metadata derived from the verified downloads. Once those
 objects are verified, the same metadata advances ``codex/channels/latest`` when
-the release is marked latest and ``codex/channels/prerelease`` for prereleases.
-Stable releases also update the mutable ``codex/install.sh`` and
+the release is marked latest and ``codex/channels/prerelease`` for prereleases
+that are newer than its current version, or when that version is unreadable.
+Latest stable releases also update the mutable ``codex/install.sh`` and
 ``codex/install.ps1`` bootstrap aliases from their verified versioned assets.
+An older stable release cannot move these aliases or the latest channel back.
 """
 
 import argparse
 import hashlib
 import json
 import os
+import random
 import re
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
 from urllib.parse import quote
+
+from releases import (
+    is_valid_release_version,
+    is_valid_stable_release_version,
+    should_update_version,
+)
 
 BUCKET = "releases"
 PREFIX = "codex"
@@ -32,15 +42,28 @@ REPOSITORY = "openai/codex"
 RELEASE_METADATA_NAME = "release.json"
 INSTALLER_NAMES = ("install.sh", "install.ps1")
 MAX_UPLOAD_WORKERS = 8
-# Keep this pattern in sync with release-tag validation in
-# .github/workflows/rust-release.yml.
-VERSION_RE = re.compile(
-    r"^[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha(?:\.[0-9]+){0,2}"
-    r"|beta(?:\.[0-9]+)?))?$"
-)
+MAX_DOWNLOAD_ATTEMPTS = 3
 CRC64_RE = re.compile(r"^[A-Za-z0-9+/]{11}=$")
 SHA256_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 MISSING_OBJECT_RE = re.compile(r"\((?:404|NoSuchKey|NotFound)\)")
+RETRYABLE_STATUSES = {"500", "502", "503", "504"}
+# gh uses different status prefixes for asset downloads and release lookups.
+DOWNLOAD_STATUS_RE = re.compile(
+    r"(?:HTTP |non-200 OK status code: )([0-9]{3})(?:[: ]|$)"
+)
+DETAIL_STATUS_RE = re.compile(
+    r"\b(?:HTTP(?:[ \t]+Error|/[0-9]+(?:\.[0-9]+)?)?"
+    r"|non-200[ \t]+OK[ \t]+status[ \t]+code:)[ \t]+([0-9]{3})\b"
+)
+TCP_ENDPOINT = r"(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|\[[0-9a-fA-F:.]+\]):[0-9]+"
+TCP_RESET = rf"read tcp {TCP_ENDPOINT}->{TCP_ENDPOINT}: read: connection reset by peer"
+READ_ERROR = rf"(?:unexpected EOF|{TCP_RESET})"
+BROKEN_HTTP1 = r"net/http: HTTP/1\.x transport connection broken: "
+DOWNLOAD_TRANSPORT_RE = re.compile(
+    rf"{READ_ERROR}"
+    rf'|Get "https://[^"\s]+": (?:EOF|(?:{BROKEN_HTTP1})?{READ_ERROR})'
+    r"|stream error: stream ID [0-9]+; PROTOCOL_ERROR; received from peer"
+)
 
 
 class PublishError(RuntimeError):
@@ -130,6 +153,31 @@ def get_release_metadata(tag: str, directory: Path, stage: str) -> list[ReleaseA
     return sorted(expected.values(), key=lambda asset: asset.path.name)
 
 
+def is_retryable_download(error: Exception) -> bool:
+    if not isinstance(error, subprocess.CalledProcessError) or error.returncode != 1:
+        return False
+    stderr = (error.stderr or "").strip()
+    first, *details = stderr.splitlines() or [""]
+    if DOWNLOAD_TRANSPORT_RE.fullmatch(first):
+        return not details
+    # gh can report only the last failure in a concurrent batch. If a 502
+    # masks an earlier 403, both missing files can be retried.
+    status = DOWNLOAD_STATUS_RE.match(first)
+    if not status or status.group(1) not in RETRYABLE_STATUSES:
+        return False
+    # Upstream statuses can appear anywhere in the message, even on the first line.
+    for detail in DETAIL_STATUS_RE.finditer(stderr):
+        code = detail.group(1)
+        if not code.startswith("2") and code not in RETRYABLE_STATUSES:
+            return False
+    for line in map(str.lstrip, details):
+        if line.startswith(("context canceled", 'Get "', "read tcp ", "stream error:")):
+            return False
+        if line in {"EOF", "unexpected EOF"}:
+            return False
+    return True
+
+
 def download_assets(tag: str, directory: Path, assets: list[ReleaseAsset]) -> None:
     if not assets:
         return
@@ -144,15 +192,42 @@ def download_assets(tag: str, directory: Path, assets: list[ReleaseAsset]) -> No
         "--dir",
         str(directory),
     ]
-    for asset in assets:
-        command.extend(["--pattern", asset.path.name])
+    pending = assets
+    for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS + 1):
+        args = command.copy()
+        if attempt > 1:
+            args.append("--clobber")
+        for asset in pending:
+            args.extend(["--pattern", asset.path.name])
 
-    try:
-        run_command(command)
-    except (OSError, subprocess.CalledProcessError) as error:
-        raise PublishError(
-            f"GitHub release download failed for {tag}: {error}"
-        ) from error
+        try:
+            run_command(args)
+            break
+        except (OSError, subprocess.CalledProcessError) as error:
+            failure = PublishError(f"GitHub release download failed for {tag}: {error}")
+            if not is_retryable_download(error):
+                raise failure from error
+
+            # gh can leave a mix of complete and partial files. Every upload
+            # still checks size and SHA-256 against the original metadata.
+            pending = [
+                asset
+                for asset in pending
+                if not asset.path.is_file() or asset.path.stat().st_size < asset.size
+            ]
+            if not pending:
+                # A truncated response can still contain every expected byte.
+                for asset in assets:
+                    validate_asset(asset)
+                return
+            if attempt == MAX_DOWNLOAD_ATTEMPTS:
+                raise failure from error
+            delay = random.uniform(1, 2) * 2**attempt
+            print(
+                f"Retrying {len(pending)} GitHub asset downloads in {delay:.1f}s",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
 
     if any(not asset.path.is_file() for asset in assets):
         raise PublishError("GitHub returned invalid release assets")
@@ -263,6 +338,41 @@ def verify_remote(
             f"sha256={expected_sha256}, got size={size} sha256={sha256} "
             f"crc64nvme={crc64}"
         )
+
+
+def should_update_channel(endpoint: str, version: str, channel: str) -> bool:
+    # Read R2 directly: the public CDN may still serve an older version.
+    key = f"{PREFIX}/channels/{channel}"
+    url = f"s3://{BUCKET}/{key}"
+    try:
+        raw = run_command(["aws", "s3", "cp", url, "-", "--endpoint-url", endpoint])
+    except subprocess.CalledProcessError as error:
+        if MISSING_OBJECT_RE.search(error.stderr or ""):
+            return True
+        raise_s3("read", key, error, (error.stderr or "").strip())
+    except OSError as error:
+        raise_s3("read", key, error)
+
+    try:
+        metadata = json.loads(raw)
+    except json.JSONDecodeError as error:
+        if channel == "latest":
+            raise PublishError(f"invalid channel metadata for {key}") from error
+        return True
+    tag = metadata.get("tag_name") if isinstance(metadata, dict) else None
+    if not isinstance(tag, str) or not tag.startswith("rust-v"):
+        if channel == "latest":
+            raise PublishError(f"invalid channel metadata for {key}")
+        return True
+
+    current = tag.removeprefix("rust-v")
+    if channel == "latest":
+        if not is_valid_stable_release_version(current):
+            raise PublishError(f"invalid stable version in channel metadata for {key}")
+        # Reruns can repair installer writes interrupted before channel finalization.
+        if version == current:
+            return True
+    return should_update_version(version, current)
 
 
 def publish_installers(endpoint: str, tag: str, assets: list[ReleaseAsset]) -> None:
@@ -384,7 +494,7 @@ def main() -> int:
             raise PublishError("AWS_ENDPOINT_URL is required for the R2 S3 endpoint")
 
         version = args.tag.removeprefix("rust-v")
-        if args.tag == version or not VERSION_RE.fullmatch(version):
+        if args.tag == version or not is_valid_release_version(version):
             raise PublishError(f"invalid rust release tag: {args.tag}")
         with tempfile.TemporaryDirectory() as temp_dir:
             assets_directory = Path(temp_dir) / "assets"
@@ -414,7 +524,7 @@ def main() -> int:
                 asset for asset in assets if asset.path.name not in previously_published
             ]
             required_downloads = list(remaining)
-            if args.prerelease == "false":
+            if args.prerelease == "false" and args.make_latest == "true":
                 required_downloads.extend(
                     asset
                     for asset in assets
@@ -476,13 +586,17 @@ def main() -> int:
                 f"size={metadata_size} sha256={metadata_sha256}",
                 file=sys.stderr,
             )
-            if args.prerelease == "false":
-                publish_installers(endpoint, args.tag, assets)
             channels = []
-            if args.make_latest == "true":
+            if args.make_latest == "true" and should_update_channel(
+                endpoint, version, "latest"
+            ):
                 channels.append("latest")
-            if args.prerelease == "true":
+            if args.prerelease == "true" and should_update_channel(
+                endpoint, version, "prerelease"
+            ):
                 channels.append("prerelease")
+            if "latest" in channels and args.prerelease == "false":
+                publish_installers(endpoint, args.tag, assets)
             for channel in channels:
                 channel_key = f"{PREFIX}/channels/{channel}"
                 put_object(

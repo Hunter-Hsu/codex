@@ -8,6 +8,14 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
+#[cfg(unix)]
+#[test]
+fn native_parent_segments_are_not_stable_file_urls() {
+    for path in ["/C|/link/../x", "/../C|/x"] {
+        assert!(PathUri::try_from(Url::from_file_path(path).unwrap()).is_err());
+    }
+}
+
 #[test]
 fn native_byte_joins_preserve_foreign_posix_filenames() {
     let base = PathUri::parse("file:///root/%FE/admin").unwrap();
@@ -32,6 +40,35 @@ fn native_byte_joins_preserve_foreign_posix_filenames() {
             .join_native_bytes(b"\xff")
             .is_err()
     );
+}
+
+#[test]
+fn join_native_no_dotdot_checks_components_using_the_base_convention() {
+    let posix = PathUri::parse("file:///repo").unwrap();
+    let windows = PathUri::parse("file:///C:/repo").unwrap();
+    for (base, path) in [
+        (&posix, b"../clip.wav".as_slice()),
+        (&posix, b"/repo/link/../\xff"),
+        (&windows, br"link\../clip.wav"),
+        (&windows, br"C:..\clip.wav"),
+    ] {
+        assert_eq!(
+            base.join_native_no_dotdot(path),
+            Err(PathUriParseError::ParentComponent(
+                String::from_utf8_lossy(path).into_owned()
+            ))
+        );
+    }
+    for (base, path) in [
+        (&posix, br"link\..\clip.wav".as_slice()),
+        (&posix, b"./\xff..wav"),
+        (&windows, br"C:\clips\name..wav"),
+    ] {
+        assert_eq!(
+            base.join_native_no_dotdot(path).unwrap(),
+            base.join_native_bytes(path).unwrap()
+        );
+    }
 }
 
 #[test]
@@ -532,6 +569,38 @@ fn file_uri_round_trips_literal_percent_characters() {
     assert_eq!(uri.basename(), Some("file".to_string()));
 }
 
+#[cfg(windows)]
+#[test]
+fn host_windows_paths_round_trip_through_file_uris() {
+    for native in [
+        r"C:\temp\test-file.txt",
+        r"C:/temp/test-file.txt",
+        r"C:\temp/test-file.txt",
+        r"\\127.0.0.1\c$\temp\test-file.txt",
+        r"//127.0.0.1/c$/temp/test-file.txt",
+        r"\\LOCALHOST\c$\temp\test-file.txt",
+        r"//LOCALHOST/c$/temp/test-file.txt",
+        r"\\.\C:\temp\test-file.txt",
+        r"\\?\C:\temp\test-file.txt",
+        r"\\.\UNC\LOCALHOST\c$\temp\test-file.txt",
+        r"\\?\UNC\server\share\temp\test-file.txt",
+        r"\\.\COM1",
+        r"\\?\Volume{00000000-0000-0000-0000-000000000000}\file.txt",
+    ] {
+        let expected =
+            codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path_checked(native)
+                .expect(native);
+        let uri = PathUri::from_host_native_path(native).expect(native);
+        let restored = PathUri::parse(&uri.to_string()).expect("parse URI");
+        assert_eq!(
+            restored.infer_path_convention(),
+            Some(PathConvention::Windows),
+            "{native}"
+        );
+        assert_eq!(restored.to_abs_path().expect(native), expected, "{native}");
+    }
+}
+
 #[test]
 #[cfg(windows)]
 fn file_uri_round_trips_windows_unc_paths() {
@@ -958,6 +1027,93 @@ fn join_normalizes_absolute_parent_segments() {
 }
 
 #[test]
+fn absolute_windows_paths_round_trip() {
+    for (native, expected) in [
+        (r"c:\temp\test-file.txt", r"C:\temp\test-file.txt"),
+        (r"C:/temp/test-file.txt", r"C:\temp\test-file.txt"),
+        (r"C:\temp/test-file.txt", r"C:\temp\test-file.txt"),
+        (
+            r"\\127.0.0.1\c$\temp\test-file.txt",
+            r"\\127.0.0.1\c$\temp\test-file.txt",
+        ),
+        (
+            r"//127.0.0.1/c$/temp/test-file.txt",
+            r"\\127.0.0.1\c$\temp\test-file.txt",
+        ),
+        (
+            r"\\server/share\temp/test-file.txt",
+            r"\\server\share\temp\test-file.txt",
+        ),
+        (
+            r"\\LOCALHOST\c$\temp\test-file.txt",
+            r"\\LOCALHOST\c$\temp\test-file.txt",
+        ),
+        (
+            r"//LOCALHOST/c$/temp/test-file.txt",
+            r"//LOCALHOST/c$/temp/test-file.txt",
+        ),
+        (
+            r"/\LOCALHOST/c$/temp/test-file.txt",
+            r"/\LOCALHOST/c$/temp/test-file.txt",
+        ),
+        (
+            r"\/LOCALHOST/c$/temp/test-file.txt",
+            r"\/LOCALHOST/c$/temp/test-file.txt",
+        ),
+        (r"\\.\c:\temp\test-file.txt", r"C:\temp\test-file.txt"),
+        (r"\\?\c:\temp\test-file.txt", r"C:\temp\test-file.txt"),
+        (
+            r"\\.\UNC\server\c$\temp\test-file.txt",
+            r"\\server\c$\temp\test-file.txt",
+        ),
+        (
+            r"\\?\UNC\server\c$\temp\test-file.txt",
+            r"\\server\c$\temp\test-file.txt",
+        ),
+        (
+            r"\\.\UNC\LOCALHOST\c$\temp\test-file.txt",
+            r"\\.\UNC\LOCALHOST\c$\temp\test-file.txt",
+        ),
+        (r"\\.\COM1", r"\\.\COM1"),
+        (
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\file.txt",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\file.txt",
+        ),
+        (r"//./COM1", r"//./COM1"),
+        (r"//./C:/temp/test-file.txt", r"//./C:/temp/test-file.txt"),
+        (r"//?/C:/temp/test-file.txt", r"//?/C:/temp/test-file.txt"),
+        (
+            r"//./UNC/server/share/file.txt",
+            r"//./UNC/server/share/file.txt",
+        ),
+        (
+            r"//?/UNC/server/share/file.txt",
+            r"//?/UNC/server/share/file.txt",
+        ),
+        (
+            r"C:/a b/日本語/100%#file.txt:stream",
+            r"C:\a b\日本語\100%#file.txt:stream",
+        ),
+    ] {
+        let uri = LegacyAppPathString::from_string(native)
+            .to_path_uri(PathConvention::Windows)
+            .expect(native);
+        let serialized = serde_json::to_string(&uri).expect("serialize URI");
+        let restored: PathUri = serde_json::from_str(&serialized).expect("deserialize URI");
+        assert_eq!(
+            (
+                restored.infer_path_convention(),
+                restored.inferred_native_path_string()
+            ),
+            (Some(PathConvention::Windows), expected.to_string()),
+            "{native}"
+        );
+        let base = PathUri::parse("file:///D:/workspace").expect("base URI");
+        assert_eq!(base.join(native).expect(native), restored, "{native}");
+    }
+}
+
+#[test]
 fn windows_namespace_normalization_preserves_opaque_paths() {
     let base = PathUri::parse("file:///C:/workspace").expect("valid Windows base URI");
 
@@ -1023,6 +1179,8 @@ fn join_absolute_parent_segments_stop_at_native_path_roots() {
 #[test]
 fn join_collapses_redundant_absolute_separators() {
     for (base, path, expected) in [
+        ("file:///repo/a//b", "../../out", "file:///repo/out"),
+        ("file:///tmp", "../C|/a", "file:///C%7C/a"),
         ("file:///workspace", "/tmp///", "file:///tmp/"),
         ("file:///workspace", "///", "file:///"),
         (
@@ -1057,6 +1215,24 @@ fn join_replaces_windows_absolute_path() {
         base.join(r"D:\tmp\test.rs"),
         Ok(PathUri::parse("file:///D:/tmp/test.rs").expect("valid absolute URI"))
     );
+}
+
+#[test]
+fn windows_relative_paths_accept_both_separators() {
+    let base = PathUri::parse("file:///C:/workspace/src").expect("base URI");
+    for (native, expected) in [
+        (r"..\tests/file.rs", "file:///C:/workspace/tests/file.rs"),
+        (r"../tests\file.rs", "file:///C:/workspace/tests/file.rs"),
+        (r"/temp/file.rs", "file:///C:/temp/file.rs"),
+        (r"\temp/file.rs", "file:///C:/temp/file.rs"),
+        (r"c:tests/file.rs", "file:///C:/workspace/src/tests/file.rs"),
+    ] {
+        assert_eq!(
+            base.join(native).expect(native),
+            PathUri::parse(expected).unwrap()
+        );
+    }
+    assert!(base.join("D:tests/file.rs").is_err());
 }
 
 #[test]
@@ -1106,6 +1282,12 @@ fn join_rejects_windows_other_drive_relative_path() {
 
 #[test]
 fn join_parent_segments_preserve_windows_drive_or_share_anchor() {
+    let server = PathUri::parse("file://server/").unwrap();
+    assert_eq!(
+        server.join(r"share\..\Windows").unwrap().to_string(),
+        "file://server/share/Windows"
+    );
+
     for (base, expected) in [
         ("file:///C:/base/dir", "file:///C:/Windows"),
         (
@@ -1155,6 +1337,12 @@ fn join_uses_the_base_uri_path_convention() {
 fn starts_with_uses_uri_segment_boundaries() {
     for (path, base, expected) in [
         ("file:///workspace/plugin", "file:///", true),
+        ("file:///workspace", "file:///workspace/plugin", false),
+        (
+            "file:///workspace//plugin/assets",
+            "file:///workspace/plugin/",
+            true,
+        ),
         ("file:///workspace/plugin", "file:///workspace/plugin", true),
         (
             "file:///workspace/plugin/assets/icon.svg",
@@ -1286,5 +1474,27 @@ fn to_url_returns_the_validated_url() {
     assert_eq!(
         uri.to_url(),
         Url::parse("file:///workspace/a%20file.rs").expect("valid URL")
+    );
+}
+
+#[test]
+fn relative_and_absolute_paths_preserve_the_same_filename() {
+    let base = PathUri::parse("file:///tmp/%FE").unwrap();
+    for name in ["report ", ".. ", "a\u{1f}"] {
+        let joined = base.join(name).unwrap();
+        assert_eq!(joined.basename().as_deref(), Some(name));
+    }
+    let name = "a\tb\rc\nd%20\\e?#";
+    let expected = "a%09b%0Dc%0Ad%2520%5Ce%3F%23";
+    assert_eq!(
+        base.join(name).unwrap().to_string(),
+        format!("file:///tmp/%FE/{expected}")
+    );
+    let absolute =
+        PathUri::from_absolute_native_path(&format!("/C|/{name}"), PathConvention::Posix).unwrap();
+    assert_eq!(base.join(&format!("../../C|/{name}")).unwrap(), absolute);
+    assert_eq!(
+        base.join("../../c:/a").unwrap(),
+        base.join("/c:/a").unwrap()
     );
 }

@@ -3,10 +3,13 @@ use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
+use codex_utils_output_truncation::ErrorContextBudget;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+use crate::environment_selection::EnvironmentStatus;
+use crate::environment_selection::TurnEnvironmentState;
 use crate::function_tool::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
@@ -47,36 +50,47 @@ pub(crate) struct WaitForEnvironmentHandler {
 }
 
 impl WaitForEnvironmentHandler {
-    pub(crate) fn new(config: &WaitForEnvironmentToolConfig) -> Self {
-        let combined_description_bytes = config
-            .tool_description
-            .len()
-            .saturating_add(config.environment_id_description.len());
-        if combined_description_bytes <= MAX_COMBINED_DESCRIPTION_BYTES {
-            let handler = Self {
-                tool_description: config.tool_description.clone(),
-                environment_id_description: config.environment_id_description.clone(),
-            };
-            if serde_json::to_vec(&handler.spec())
-                .is_ok_and(|serialized| serialized.len() <= MAX_SERIALIZED_TOOL_SPEC_BYTES)
-            {
-                return handler;
+    pub(crate) fn new(
+        config: Option<&WaitForEnvironmentToolConfig>,
+        id_only_context: bool,
+    ) -> Self {
+        // Host wording can point to a status marker that the ID-only context omits.
+        let id_override =
+            id_only_context.then_some("The ID of an environment whose status is `starting`.");
+        if let Some(config) = config {
+            let id_description = id_override.unwrap_or(&config.environment_id_description);
+            let combined_description_bytes = config
+                .tool_description
+                .len()
+                .saturating_add(id_description.len());
+            if combined_description_bytes <= MAX_COMBINED_DESCRIPTION_BYTES {
+                let handler = Self {
+                    tool_description: config.tool_description.clone(),
+                    environment_id_description: id_description.to_string(),
+                };
+                if serde_json::to_vec(&handler.spec())
+                    .is_ok_and(|serialized| serialized.len() <= MAX_SERIALIZED_TOOL_SPEC_BYTES)
+                {
+                    return handler;
+                }
             }
-        }
 
-        tracing::warn!(
-            "oversized wait_for_environment tool configuration; falling back to Core defaults"
-        );
-        Self::default()
+            tracing::warn!(
+                "oversized wait_for_environment tool configuration; falling back to Core defaults"
+            );
+        }
+        Self {
+            tool_description: DEFAULT_TOOL_DESCRIPTION.to_string(),
+            environment_id_description: id_override
+                .unwrap_or(DEFAULT_ENVIRONMENT_ID_DESCRIPTION)
+                .to_string(),
+        }
     }
 }
 
 impl Default for WaitForEnvironmentHandler {
     fn default() -> Self {
-        Self {
-            tool_description: DEFAULT_TOOL_DESCRIPTION.to_string(),
-            environment_id_description: DEFAULT_ENVIRONMENT_ID_DESCRIPTION.to_string(),
-        }
+        Self::new(/*config*/ None, /*id_only_context*/ false)
     }
 }
 
@@ -103,10 +117,7 @@ impl ToolExecutor<ToolInvocation> for WaitForEnvironmentHandler {
         })
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let ToolInvocation {
                 payload,
@@ -123,35 +134,42 @@ impl ToolExecutor<ToolInvocation> for WaitForEnvironmentHandler {
             };
             let args: WaitForEnvironmentArgs = parse_arguments(&arguments)?;
             let environment_id = args.environment_id;
-            let already_ready = step_context
+            let selected = step_context
                 .environments
-                .turn_environments()
-                .any(|environment| environment.selection.environment_id == environment_id);
-            if !already_ready {
-                let Some(environment) = step_context
-                    .environments
-                    .starting()
-                    .find(|environment| environment.selection.environment_id == environment_id)
-                    .cloned()
-                else {
+                .environments
+                .iter()
+                .find(|state| state.selection().environment_id == environment_id);
+            let environment = match selected {
+                Some(TurnEnvironmentState::Ready(environment)) => {
+                    environment.environment().as_ref()
+                }
+                Some(TurnEnvironmentState::Starting(environment)) => environment
+                    .wait_until_ready()
+                    .await
+                    .map_err(|error| environment_failure(&environment_id, &error.to_string()))?,
+                Some(TurnEnvironmentState::Failed { error, .. }) => {
+                    return Err(environment_failure(&environment_id, error));
+                }
+                None => {
                     return Err(FunctionCallError::RespondToModel(format!(
                         "environment `{environment_id}` is neither ready nor starting"
                     )));
-                };
-
-                environment.wait_until_ready().await.map_err(|_| {
-                    FunctionCallError::RespondToModel(format!(
-                        "Environment `{environment_id}` failed to start and is unavailable. Continue without it."
-                    ))
-                })?;
-            }
+                }
+            };
 
             Ok(boxed_tool_output(JsonToolOutput::new(json!({
                 "environment_id": environment_id,
-                "status": "ready",
+                "status": EnvironmentStatus::attached(environment).as_str(),
             }))))
         })
     }
 }
 
 impl CoreToolRuntime for WaitForEnvironmentHandler {}
+
+fn environment_failure(environment_id: &str, error: &str) -> FunctionCallError {
+    let reason = ErrorContextBudget::default().take(error);
+    FunctionCallError::RespondToModel(format!(
+        "Environment `{environment_id}` failed to start: {reason}"
+    ))
+}

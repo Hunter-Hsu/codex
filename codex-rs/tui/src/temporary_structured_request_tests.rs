@@ -1,21 +1,35 @@
 use super::STRUCTURED_RESPONSE_MAX_BYTES;
 use super::TemporaryStructuredThreadOptions;
+use super::TemporaryThreadKind;
 use super::collect_structured_response;
 use super::start_temporary_thread;
+use crate::legacy_core::config::ConfigBuilder;
 use crate::test_support::PathBufExt;
+use codex_app_server_client::AppServerClient;
+use codex_app_server_client::AppServerEvent;
+use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ItemCompletedNotification;
+use codex_app_server_protocol::SandboxPolicy;
 use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemPayload;
+use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnStatus;
+use codex_config::LoaderOverrides;
+use codex_exec_server::EnvironmentManager;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::sync::mpsc::unbounded_channel;
 
 fn agent_message_notification(turn_id: &str, text: &str) -> ServerNotification {
-    ServerNotification::ItemCompleted(ItemCompletedNotification {
-        item: ThreadItem::AgentMessage {
+    ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+        "thread-1".to_string(),
+        turn_id.to_string(),
+        ThreadItemPayload::AgentMessage {
+            file_environment: None,
+            moderation: None,
             id: "message-1".to_string(),
             text: text.to_string(),
             phase: None,
@@ -23,10 +37,9 @@ fn agent_message_notification(turn_id: &str, text: &str) -> ServerNotification {
             delivery: None,
             questions: None,
         },
-        thread_id: "thread-1".to_string(),
-        turn_id: turn_id.to_string(),
-        completed_at_ms: 0,
-    })
+        /*started_at_ms*/ None,
+        /*completed_at_ms*/ 0,
+    ))
 }
 
 fn turn_completed_notification(turn_id: &str, status: TurnStatus) -> ServerNotification {
@@ -34,6 +47,8 @@ fn turn_completed_notification(turn_id: &str, status: TurnStatus) -> ServerNotif
         thread_id: "thread-1".to_string(),
         turn: Turn {
             id: turn_id.to_string(),
+            client_turn_id: None,
+            root_turn_id: None,
             items: Vec::new(),
             items_view: Default::default(),
             status,
@@ -43,6 +58,134 @@ fn turn_completed_notification(turn_id: &str, status: TurnStatus) -> ServerNotif
             duration_ms: None,
         },
     })
+}
+
+#[tokio::test]
+async fn managed_workspace_default_respects_read_only_availability() -> color_eyre::Result<()> {
+    for (kind, read_only_allowed, policies, expected_approval) in [
+        (
+            TemporaryThreadKind::Recap,
+            true,
+            r#""on-request""#,
+            AskForApproval::OnRequest,
+        ),
+        (
+            TemporaryThreadKind::Recap,
+            false,
+            r#""on-request""#,
+            AskForApproval::OnRequest,
+        ),
+        (
+            TemporaryThreadKind::Title,
+            true,
+            r#""on-request", "never""#,
+            AskForApproval::Never,
+        ),
+        (
+            TemporaryThreadKind::Title,
+            true,
+            r#""on-request""#,
+            AskForApproval::OnRequest,
+        ),
+    ] {
+        let codex_home = tempdir()?;
+        let requirements_path = codex_home.path().join("requirements.toml");
+        std::fs::write(
+            &requirements_path,
+            format!(
+                "allowed_approval_policies = [{policies}]\n\
+                 default_permissions = \":workspace\"\n\n\
+                 [features]\nskill_mcp_dependency_install = true\n\n\
+                 [allowed_permission_profiles]\n\
+                 \":read-only\" = {read_only_allowed}\n\
+                 \":workspace\" = true\n"
+            ),
+        )?;
+        let loader_overrides = LoaderOverrides {
+            system_requirements_path: Some(requirements_path),
+            ignore_project_config: true,
+            ..LoaderOverrides::without_managed_config_for_tests()
+        };
+        let config = ConfigBuilder::default()
+            .codex_home(codex_home.path().to_path_buf())
+            .fallback_cwd(Some(codex_home.path().to_path_buf()))
+            .loader_overrides(loader_overrides.clone())
+            .build()
+            .await?;
+        let options = TemporaryStructuredThreadOptions {
+            kind,
+            model: "gpt-5.2".to_string(),
+            model_provider: config.model_provider_id.clone(),
+            cwd: config.cwd.to_string_lossy().into_owned(),
+            active_permission_profile: config
+                .permissions
+                .active_permission_profile()
+                .map(|profile| profile.id),
+        };
+        let client = crate::start_embedded_app_server(
+            Default::default(),
+            config,
+            Vec::new(),
+            loader_overrides,
+            /*strict_config*/ false,
+            Default::default(),
+            codex_feedback::CodexFeedback::new(),
+            Arc::new(EnvironmentManager::default_for_tests()),
+            Default::default(),
+            &mut codex_app_server_client::EmbeddedStorage::default(),
+        )
+        .await?;
+        let mut app_server = AppServerClient::InProcess(client);
+        let result = start_temporary_thread(&app_server.request_handle(), options).await;
+        // Thread/start warnings precede thread/started on the connection.
+        tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 5), async {
+            loop {
+                let AppServerEvent::ServerNotification(notification) =
+                    app_server.next_event().await.expect("thread startup event")
+                else {
+                    continue;
+                };
+                match *notification {
+                    ServerNotification::ConfigWarning(warning)
+                        if kind == TemporaryThreadKind::Recap =>
+                    {
+                        assert!(
+                            !warning.summary.contains("`approval_policy`"),
+                            "{warning:?}"
+                        );
+                    }
+                    ServerNotification::ThreadStarted(_) => break,
+                    _ => {}
+                }
+            }
+        })
+        .await?;
+        app_server.shutdown().await?;
+
+        if read_only_allowed {
+            let response = result?;
+            assert_eq!(
+                (
+                    response.active_permission_profile.map(|profile| profile.id),
+                    response.approval_policy,
+                    response.sandbox,
+                ),
+                (
+                    Some(":read-only".to_string()),
+                    expected_approval,
+                    SandboxPolicy::ReadOnly {
+                        network_access: false,
+                    },
+                ),
+            );
+        } else {
+            assert_eq!(
+                result.expect_err("read-only must be allowed").to_string(),
+                "temporary structured thread did not start with read-only permissions",
+            );
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -74,11 +217,11 @@ async fn preserves_custom_permissions_and_disables_required_mcp_servers() -> col
     let response = start_temporary_thread(
         &app_server.request_handle(),
         TemporaryStructuredThreadOptions {
+            kind: TemporaryThreadKind::Recap,
             model: "gpt-5.2".to_string(),
             model_provider: config.model_provider_id.clone(),
             cwd: config.cwd.display().to_string(),
             active_permission_profile: Some("title-restricted".to_string()),
-            mcp_server_names: vec!["forbidden".to_string()],
         },
     )
     .await?;
@@ -88,11 +231,13 @@ async fn preserves_custom_permissions_and_disables_required_mcp_servers() -> col
             response.active_permission_profile.map(|profile| profile.id),
             response.model_provider,
             response.thread.ephemeral,
+            response.thread.thread_source,
         ),
         (
             Some("title-restricted".to_string()),
             config.model_provider_id,
             true,
+            Some(ThreadSource::Feature("system".to_string())),
         )
     );
 

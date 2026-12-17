@@ -151,7 +151,7 @@ bazel-lock-check:
 
 [windows]
 bazel-lock-check:
-    bazel mod deps --lockfile_mode=error; if ($LASTEXITCODE -ne 0) { Write-Error "MODULE.bazel.lock is out of date. Run 'just bazel-lock-update' and commit the updated lockfile."; exit 1 }
+    bazel mod deps --lockfile_mode=error; if ($LASTEXITCODE -ne 0) { Write-Error "Unable to verify MODULE.bazel.lock; see the Bazel error above. If Bazel reports an out-of-date lockfile, run 'just bazel-lock-update' and commit the updated lockfile."; exit 1 }
 
 bazel-test:
     bazel test --test_tag_filters=-argument-comment-lint //... --keep_going
@@ -168,6 +168,10 @@ bazel-argument-comment-lint:
 
 build-for-release:
     bazel build //codex-rs/cli:release_binaries
+
+# Regenerate the UI extensions manifest and bundled provider references.
+write-ui-extensions-versioning:
+    npm exec --yes --ignore-scripts --package=typescript@5.9.2 -- node tui/tests/fixtures/ui_tree/write-references.cjs
 
 # Regenerate the json schema for config.toml from the current config types.
 write-config-schema:

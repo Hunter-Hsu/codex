@@ -1,16 +1,22 @@
 //! Keeps persistent-mode developer instructions current without repeating unchanged context.
-//! Mode changes retire prior instructions; missing catalog values use the bundled default.
+//! Mode changes retire prior instructions; callers provide the resolved instruction template.
 
 use super::PreviousSectionState;
+use super::SectionTransition;
 use super::WorldStateHash;
 use super::WorldStateSection;
+use super::WorldStateUpdate;
 use crate::context::ContextualUserFragment;
+use codex_context_fragments::AnnotatedContent;
+use codex_context_fragments::message_from_parts;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
-use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::models::ContentItemMetadata;
+use codex_protocol::models::input_text;
+use codex_protocol::openai_models::PersistentTurnBudget;
 use serde::Deserialize;
 use serde::Serialize;
 
-const DEFAULT_INSTRUCTIONS: &str = include_str!("../../../assets/persistent_mode.md");
 const REPLACEMENT_NOTICE: &str = "These persistent-mode instructions replace all previously provided persistent-mode instructions.";
 const REMOVAL_NOTICE: &str =
     "The previously provided persistent-mode instructions no longer apply.";
@@ -37,8 +43,8 @@ impl ContextualUserFragment for PersistentModeState {
         ("<persistent_mode>", "</persistent_mode>")
     }
 
-    fn body(&self) -> String {
-        format!("\n{}\n", self.instructions)
+    fn body(&self) -> ContentItem {
+        input_text(format!("\n{}\n", self.instructions))
     }
 }
 
@@ -50,22 +56,19 @@ pub(crate) struct PersistentModeSnapshot {
 
 impl PersistentModeState {
     pub(crate) fn new(
-        reasoning_effort: Option<&ReasoningEffort>,
-        catalog_instructions: Option<&str>,
-        send_user_message_async_available: bool,
+        enabled: bool,
+        instructions_template: &str,
+        approval_request_tool: Option<&str>,
+        async_message_tool: &str,
     ) -> Self {
-        let instructions = if reasoning_effort == Some(&ReasoningEffort::Persistent) {
-            catalog_instructions
-                .unwrap_or(DEFAULT_INSTRUCTIONS)
+        let instructions = if enabled {
+            let channel = approval_request_tool
+                .map(|tool| format!(" via {tool}"))
+                .unwrap_or_default();
+            instructions_template
                 .trim()
-                .replace(
-                    "{{ approval_request_channel }}",
-                    if send_user_message_async_available {
-                        " via functions.send_user_message_async"
-                    } else {
-                        ""
-                    },
-                )
+                .replace("{{ approval_request_channel }}", &channel)
+                .replace("{{ async_message_tool }}", async_message_tool)
         } else {
             String::new()
         };
@@ -76,13 +79,6 @@ impl PersistentModeState {
 impl WorldStateSection for PersistentModeState {
     const ID: &'static str = "persistent_mode";
     type Snapshot = PersistentModeSnapshot;
-
-    fn snapshot(&self) -> Self::Snapshot {
-        PersistentModeSnapshot {
-            instructions: (!self.instructions.is_empty())
-                .then(|| WorldStateHash::from_fragment(self)),
-        }
-    }
 
     fn matches_legacy_fragment(role: &str, text: &str) -> bool {
         role == "developer" && Self::matches_text(text)
@@ -99,10 +95,13 @@ impl WorldStateSection for PersistentModeState {
     fn render_diff(
         &self,
         previous: PreviousSectionState<'_, Self::Snapshot>,
-    ) -> Option<Box<dyn ContextualUserFragment>> {
-        if matches!(previous, PreviousSectionState::Known(previous) if previous == &self.snapshot())
-        {
-            return None;
+    ) -> SectionTransition<Self::Snapshot> {
+        let current = PersistentModeSnapshot {
+            instructions: (!self.instructions.is_empty())
+                .then(|| WorldStateHash::from_fragment(self)),
+        };
+        if matches!(previous, PreviousSectionState::Known(previous) if previous == &current) {
+            return (None, Vec::new());
         }
         let previous_had_instructions = match previous {
             PreviousSectionState::Absent => false,
@@ -110,12 +109,109 @@ impl WorldStateSection for PersistentModeState {
             PreviousSectionState::Known(previous) => previous.instructions.is_some(),
         };
         let instructions = match (self.instructions.as_str(), previous_had_instructions) {
-            ("", false) => return None,
+            ("", false) => return (Some(current), Vec::new()),
             ("", true) => REMOVAL_NOTICE.to_string(),
             (instructions, true) => format!("{REPLACEMENT_NOTICE}\n\n{instructions}"),
             (instructions, false) => instructions.to_string(),
         };
-        Some(Box::new(Self { instructions }))
+        (
+            Some(current),
+            vec![WorldStateUpdate::fragment(Self { instructions })],
+        )
+    }
+}
+
+/// A fresh context needs the full budget. Within a turn only the deadline normally changes.
+#[derive(Default)]
+pub(crate) enum PersistentTurnBudgetState {
+    #[default]
+    Inactive,
+    Active {
+        turn_id: String,
+        instructions: String,
+        deadline_message: String,
+    },
+}
+
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PersistentTurnBudgetSnapshot {
+    instructions: Option<WorldStateHash>,
+    // Older snapshots have one hash for the whole message. Send full context on upgrade.
+    deadline: Option<WorldStateHash>,
+}
+
+impl PersistentTurnBudgetState {
+    pub(crate) fn new(turn_id: &str, budget: &PersistentTurnBudget, deadline: &str) -> Self {
+        Self::Active {
+            turn_id: turn_id.to_owned(),
+            instructions: budget.instructions.to_string(),
+            deadline_message: budget.deadline_template.replace("{{ deadline }}", deadline),
+        }
+    }
+}
+
+impl WorldStateSection for PersistentTurnBudgetState {
+    const ID: &'static str = "persistent_turn_budget";
+    type Snapshot = PersistentTurnBudgetSnapshot;
+
+    fn render_diff(
+        &self,
+        previous: PreviousSectionState<'_, Self::Snapshot>,
+    ) -> SectionTransition<Self::Snapshot> {
+        let (current, text) = match self {
+            Self::Inactive => {
+                let current = PersistentTurnBudgetSnapshot::default();
+                if matches!(previous, PreviousSectionState::Absent)
+                    || matches!(previous, PreviousSectionState::Known(old) if old == &current)
+                {
+                    return (None, vec![]);
+                }
+                (
+                    current,
+                    "The previous reasoning budget and deadline no longer apply.".to_owned(),
+                )
+            }
+            Self::Active {
+                turn_id,
+                instructions,
+                deadline_message,
+            } => {
+                // Consecutive turns may start within the same clock second.
+                let current = PersistentTurnBudgetSnapshot {
+                    instructions: Some(WorldStateHash::from_json(&serde_json::json!([
+                        turn_id,
+                        instructions
+                    ]))),
+                    deadline: Some(WorldStateHash::from_text(deadline_message)),
+                };
+                let text = match previous {
+                    PreviousSectionState::Known(old) if old == &current => return (None, vec![]),
+                    PreviousSectionState::Known(old)
+                        if old.instructions == current.instructions =>
+                    {
+                        format!(
+                            "<developer_instructions>{deadline_message} This replaces the previous task deadline.</developer_instructions>"
+                        )
+                    }
+                    _ => format!(
+                        "<developer_instructions>{instructions}</developer_instructions>\n\n{deadline_message}"
+                    ),
+                };
+                (current, text)
+            }
+        };
+        let part = AnnotatedContent::text(
+            text,
+            ContentItemKind("persistent_mode.turn_budget".into()),
+            ContentItemMetadata::harness(),
+        );
+        (
+            Some(current),
+            vec![WorldStateUpdate::item(message_from_parts(
+                "developer",
+                vec![part],
+            ))],
+        )
     }
 }
 

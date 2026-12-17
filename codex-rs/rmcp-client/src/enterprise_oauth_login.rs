@@ -9,13 +9,13 @@ use std::sync::Arc;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use codex_config::McpEmaTokenEndpointAuthMethod;
 use codex_config::types::AuthKeyringBackendKind;
 use codex_config::types::OAuthCredentialsStoreMode;
 use codex_exec_server::HttpClient;
 use http::Method;
 use http::header::CONTENT_LENGTH;
 use http::header::CONTENT_TYPE;
-use oauth2::TokenResponse;
 use rmcp::transport::AuthorizationManager;
 use rmcp::transport::auth::AuthorizationMetadata;
 use rmcp::transport::auth::OAuthHttpClient;
@@ -25,13 +25,16 @@ use tracing::instrument::WithSubscriber;
 use url::Host;
 use url::Url;
 
+use crate::EmaErrorDetail;
 use crate::StoredOAuthTokens;
 use crate::ema_auth_policy::validate_ema_oauth_endpoint;
 use crate::ema_claims::validate_oidc_identity_assertion;
 use crate::ema_identity::resolve_ema_idp_authorization_manager;
 use crate::http_client_adapter::StreamableHttpRedirectMode;
+use crate::oauth::EnabledStoreMode;
 use crate::oauth::EnterpriseOAuthGeneration;
 use crate::oauth::EnterpriseOAuthGenerationFile;
+use crate::oauth::EnterpriseOAuthGenerationKind;
 use crate::oauth::RefreshCredentialLock;
 use crate::oauth::delete_oauth_tokens_with_lock_held;
 use crate::oauth::save_oauth_tokens_with_lock_held;
@@ -53,7 +56,21 @@ pub struct EnterpriseOAuthCredentialGuard {
 }
 
 impl EnterpriseOAuthCredentialGuard {
-    pub async fn acquire(
+    pub async fn acquire_for_logout(
+        credential_name: &str,
+        issuer: &str,
+        store_mode: OAuthCredentialsStoreMode,
+        keyring_backend: AuthKeyringBackendKind,
+    ) -> Result<Option<Self>> {
+        if store_mode == OAuthCredentialsStoreMode::Disabled {
+            return Ok(None);
+        }
+        Self::acquire(credential_name, issuer, keyring_backend)
+            .await
+            .map(Some)
+    }
+
+    async fn acquire(
         credential_name: &str,
         issuer: &str,
         keyring_backend: AuthKeyringBackendKind,
@@ -62,8 +79,13 @@ impl EnterpriseOAuthCredentialGuard {
             .with_subscriber(tracing::subscriber::NoSubscriber::default())
             .await
             .map_err(|_| anyhow!("failed to lock enterprise credentials"))?;
-        let generation_file = EnterpriseOAuthGenerationFile::open(credential_name, issuer, &lock)
-            .map_err(|_| anyhow!("failed to open enterprise login generation"))?;
+        let generation_file = EnterpriseOAuthGenerationFile::open(
+            credential_name,
+            issuer,
+            EnterpriseOAuthGenerationKind::LoginAttempt,
+            &lock,
+        )
+        .map_err(|_| anyhow!("failed to open enterprise login generation"))?;
         Ok(Self {
             credential_name: credential_name.to_owned(),
             issuer: issuer.to_owned(),
@@ -88,7 +110,7 @@ impl EnterpriseOAuthCredentialGuard {
                 &self._lock,
                 &self.credential_name,
                 &self.issuer,
-                OAuthCredentialsStoreMode::Keyring,
+                EnabledStoreMode::Keyring,
                 self.keyring_backend,
             )
         })
@@ -100,11 +122,20 @@ impl EnterpriseOAuthCredentialGuard {
 pub async fn delete_enterprise_oauth_tokens(
     credential_name: &str,
     issuer: &str,
+    store_mode: OAuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
 ) -> Result<bool> {
-    EnterpriseOAuthCredentialGuard::acquire(credential_name, issuer, keyring_backend_kind)
-        .await?
-        .delete_tokens()
+    match EnterpriseOAuthCredentialGuard::acquire_for_logout(
+        credential_name,
+        issuer,
+        store_mode,
+        keyring_backend_kind,
+    )
+    .await?
+    {
+        Some(guard) => guard.delete_tokens(),
+        None => Ok(false),
+    }
 }
 
 /// A browser login with no detached persistence worker. Dropping this handle or
@@ -120,13 +151,19 @@ impl EnterpriseOAuthLoginHandle {
         self.flow.authorization_url()
     }
 
+    /// Capture before waiting; after the handle or wait future is dropped, await
+    /// this to ensure the callback worker released its listener before rebinding.
+    pub fn callback_closed(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.flow.callback_closed()
+    }
+
     pub async fn wait(self) -> Result<EnterpriseOAuthCredentials> {
         let stored = self
             .flow
             .complete(/*emit_browser_url*/ false)
             .with_subscriber(tracing::subscriber::NoSubscriber::default())
             .await
-            .map_err(|_| anyhow!("enterprise IdP authorization failed"))?;
+            .map_err(|_| anyhow!(EmaErrorDetail::new("enterprise IdP authorization failed")))?;
         validate_enterprise_credentials(&stored)?;
         Ok(EnterpriseOAuthCredentials {
             stored,
@@ -159,26 +196,35 @@ impl EnterpriseOAuthCredentials {
             self.keyring_backend,
         )
         .await?;
-        let generation = guard
-            .generation_file
-            .current()
-            .map_err(|_| anyhow!("failed to read enterprise login generation"))?;
+        let generation = guard.generation_file.current().map_err(|_| {
+            anyhow!(EmaErrorDetail::new(
+                "failed to read enterprise login generation"
+            ))
+        })?;
         if generation.as_ref() != Some(&self.generation) {
-            bail!("enterprise sign-in was invalidated by logout");
+            bail!(EmaErrorDetail::new(
+                "enterprise sign-in was invalidated by logout"
+            ));
         }
         let Some(authority) = is_current().await else {
-            bail!("enterprise sign-in no longer matches the active account or configuration");
+            bail!(EmaErrorDetail::new(
+                "enterprise sign-in no longer matches the active account or configuration"
+            ));
         };
         tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
             save_oauth_tokens_with_lock_held(
                 &guard._lock,
                 &self.stored.server_name,
                 &self.stored,
-                OAuthCredentialsStoreMode::Keyring,
+                EnabledStoreMode::Keyring,
                 self.keyring_backend,
             )
         })
-        .map_err(|_| anyhow!("failed to store enterprise credentials"))?;
+        .map_err(|_| {
+            anyhow!(EmaErrorDetail::new(
+                "failed to store enterprise credentials"
+            ))
+        })?;
         Ok(authority)
     }
 }
@@ -188,22 +234,18 @@ impl EnterpriseOAuthCredentials {
 pub async fn perform_enterprise_oauth_login_return_url(
     request: EnterpriseOAuthLoginRequest<'_>,
 ) -> Result<EnterpriseOAuthLoginHandle> {
-    // Capture before discovery or browser setup, then release the lock while the user signs in.
-    let generation = {
+    crate::ensure_oauth_storage_enabled(request.store_mode)?;
+    let observed_generation = {
         let guard = EnterpriseOAuthCredentialGuard::acquire(
             request.credential_name,
             request.issuer,
             request.keyring_backend_kind,
         )
         .await?;
-        match guard.generation_file.current() {
-            Ok(Some(generation)) => generation,
-            Ok(None) => guard
-                .generation_file
-                .replace()
-                .map_err(|_| anyhow!("failed to initialize enterprise login generation"))?,
-            Err(_) => bail!("failed to read enterprise login generation"),
-        }
+        guard
+            .generation_file
+            .current()
+            .map_err(|_| anyhow!("failed to read enterprise login generation"))?
     };
     let flow = OauthLoginFlow::new(
         request.credential_name,
@@ -217,7 +259,12 @@ pub async fn perform_enterprise_oauth_login_return_url(
             redirect_mode: request.redirect_mode,
         },
         &["openid".to_string(), "offline_access".to_string()],
-        Some(request.client_id),
+        Some(&codex_config::McpServerOAuthConfig {
+            client_id: Some(request.client_id.to_string()),
+            client_secret: request.client_secret.map(Into::into),
+            token_endpoint_auth_method: request.token_endpoint_auth_method,
+            ..Default::default()
+        }),
         OAuthLoginPurpose::EnterpriseIdp,
         McpOAuthClientRegistration::Auto,
         /*oauth_resource*/ None,
@@ -229,7 +276,45 @@ pub async fn perform_enterprise_oauth_login_return_url(
     )
     .with_subscriber(tracing::subscriber::NoSubscriber::default())
     .await
-    .map_err(|_| anyhow!("failed to start enterprise IdP authorization"))?;
+    .map_err(|error| {
+        if error.downcast_ref::<EmaErrorDetail>().is_some() {
+            return EmaErrorDetail::from_error(&error);
+        }
+        EmaErrorDetail::from_error(&error.context(EmaErrorDetail::new(
+            "failed to start enterprise IdP authorization",
+        )))
+    })?;
+    // Keep the current attempt valid until replacement setup succeeds. A logout
+    // or another completed setup during this work must still invalidate this start.
+    let generation = async {
+        let guard = EnterpriseOAuthCredentialGuard::acquire(
+            request.credential_name,
+            request.issuer,
+            request.keyring_backend_kind,
+        )
+        .await?;
+        let current_generation = guard
+            .generation_file
+            .current()
+            .map_err(|_| anyhow!("failed to read enterprise login generation"))?;
+        if current_generation != observed_generation {
+            bail!("enterprise login changed during replacement setup");
+        }
+        guard
+            .generation_file
+            .replace()
+            .map_err(|_| anyhow!("failed to start enterprise login generation"))
+    }
+    .await;
+    let generation = match generation {
+        Ok(generation) => generation,
+        Err(error) => {
+            let callback_closed = flow.callback_closed();
+            drop(flow);
+            callback_closed.await;
+            return Err(error);
+        }
+    };
     Ok(EnterpriseOAuthLoginHandle {
         flow,
         keyring_backend: request.keyring_backend_kind,
@@ -247,11 +332,19 @@ pub(crate) fn enterprise_callback_settings(
     if client_id.is_none_or(|client_id| client_id.trim().is_empty()) {
         bail!("enterprise IdP login requires its registered client ID");
     }
-    let ip = enterprise_callback_bind_ip(callback_url)?;
-    let registered_port = callback_url
-        .map(Url::parse)
-        .transpose()?
-        .and_then(|url| url.port());
+    let (ip, registered_port) = if let Some(callback_url) = callback_url {
+        validate_ema_oauth_endpoint(callback_url, "enterprise IdP callback URL")?;
+        let callback = Url::parse(callback_url)?;
+        let ip = match (callback.scheme(), callback.host()) {
+            ("http", Some(Host::Domain("localhost"))) => Ipv4Addr::LOCALHOST.into(),
+            ("http", Some(Host::Ipv4(ip))) if ip.is_loopback() => ip.into(),
+            ("http", Some(Host::Ipv6(ip))) if ip.is_loopback() => ip.into(),
+            _ => bail!("enterprise IdP callback URL must use an HTTP loopback address"),
+        };
+        (ip, callback.port())
+    } else {
+        (Ipv4Addr::LOCALHOST.into(), None)
+    };
     if callback_port
         .zip(registered_port)
         .is_some_and(|(configured, registered)| configured != registered)
@@ -261,32 +354,10 @@ pub(crate) fn enterprise_callback_settings(
     Ok((ip, callback_port.or(registered_port)))
 }
 
-fn enterprise_callback_bind_ip(callback_url: Option<&str>) -> Result<IpAddr> {
-    let Some(callback_url) = callback_url else {
-        return Ok(Ipv4Addr::LOCALHOST.into());
-    };
-    validate_ema_oauth_endpoint(callback_url, "enterprise IdP callback URL")?;
-    let callback = Url::parse(callback_url)?;
-    if callback.scheme() == "http" {
-        match callback.host() {
-            Some(Host::Domain("localhost")) => return Ok(Ipv4Addr::LOCALHOST.into()),
-            Some(Host::Ipv4(ip)) if ip.is_loopback() => return Ok(ip.into()),
-            Some(Host::Ipv6(ip)) if ip.is_loopback() => return Ok(ip.into()),
-            _ => {}
-        }
-    }
-    bail!("enterprise IdP callback URL must use an HTTP loopback address")
-}
-
 fn validate_enterprise_credentials(stored: &StoredOAuthTokens) -> Result<()> {
-    let credentials = &stored.token_response.0;
-    if credentials
-        .refresh_token()
-        .is_none_or(|refresh_token| refresh_token.secret().trim().is_empty())
-    {
-        bail!("enterprise IdP login did not return a refresh token");
-    }
-    let assertion = credentials
+    let assertion = stored
+        .token_response
+        .0
         .extra_fields()
         .0
         .get("id_token")
@@ -303,12 +374,24 @@ fn validate_enterprise_credentials(stored: &StoredOAuthTokens) -> Result<()> {
 pub(crate) async fn resolve_enterprise_authorization_manager(
     issuer: &str,
     http_client: Arc<dyn OAuthHttpClient>,
+    client_secret: Option<&str>,
+    token_endpoint_auth_method: Option<McpEmaTokenEndpointAuthMethod>,
 ) -> Result<(AuthorizationManager, AuthorizationMetadata)> {
-    let (manager, metadata) = resolve_ema_idp_authorization_manager(
+    let (manager, mut metadata, _) = resolve_ema_idp_authorization_manager(
         issuer,
         Arc::new(EnterpriseOAuthHttpClient(http_client)),
+        client_secret,
+        token_endpoint_auth_method,
     )
     .await?;
+    if client_secret.is_some() {
+        // The SDK chooses Basic when both methods are advertised. Its login client
+        // must use the validated registration method, just like the EMA exchanges.
+        metadata.additional_fields.insert(
+            "token_endpoint_auth_methods_supported".to_owned(),
+            serde_json::json!([token_endpoint_auth_method.unwrap_or_default().as_str()]),
+        );
+    }
     validate_authorization_server_endpoints(&metadata)?;
     validate_ema_oauth_endpoint(
         &metadata.authorization_endpoint,
@@ -330,15 +413,9 @@ pub(crate) fn enterprise_authorization_url(auth_url: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-pub(crate) fn without_oauth_resource(encoded: &[u8]) -> String {
-    url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(url::form_urlencoded::parse(encoded).filter(|(key, _)| key != "resource"))
-        .finish()
-}
-
 /// rmcp supplies a resource indicator for MCP OAuth, but the independent OIDC
 /// login must not request the IdP issuer as a protected-resource audience.
-pub(crate) struct EnterpriseOAuthHttpClient(pub(crate) Arc<dyn OAuthHttpClient>);
+struct EnterpriseOAuthHttpClient(Arc<dyn OAuthHttpClient>);
 
 impl OAuthHttpClient for EnterpriseOAuthHttpClient {
     fn execute(&self, mut request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
@@ -357,8 +434,13 @@ impl OAuthHttpClient for EnterpriseOAuthHttpClient {
             && url::form_urlencoded::parse(request.request.body())
                 .any(|(key, value)| key == "grant_type" && value == "authorization_code")
         {
-            let body = without_oauth_resource(request.request.body()).into_bytes();
-            *request.request.body_mut() = body;
+            let body = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(
+                    url::form_urlencoded::parse(request.request.body())
+                        .filter(|(key, _)| key != "resource"),
+                )
+                .finish();
+            *request.request.body_mut() = body.into_bytes();
             request.request.headers_mut().remove(CONTENT_LENGTH);
         }
         self.0.execute(request)
@@ -371,6 +453,9 @@ pub struct EnterpriseOAuthLoginRequest<'a> {
     pub credential_name: &'a str,
     pub issuer: &'a str,
     pub client_id: &'a str,
+    pub client_secret: Option<&'a str>,
+    pub token_endpoint_auth_method: Option<McpEmaTokenEndpointAuthMethod>,
+    pub store_mode: OAuthCredentialsStoreMode,
     pub keyring_backend_kind: AuthKeyringBackendKind,
     pub callback_port: Option<u16>,
     pub callback_url: Option<&'a str>,

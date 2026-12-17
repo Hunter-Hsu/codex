@@ -13,7 +13,7 @@ impl App {
         turn_id: &str,
         item_id: &str,
     ) -> Option<Vec<codex_app_server_protocol::FileUpdateChange>> {
-        let channel = self.thread_event_channels.get(&thread_id)?;
+        let channel = self.threads.thread_event_channels.get(&thread_id)?;
         let store = channel.store.lock().await;
         store.file_change_changes(turn_id, item_id)
     }
@@ -22,7 +22,7 @@ impl App {
         &mut self,
         event: ThreadBufferedEvent,
     ) {
-        let changes = match (&event, self.active_thread_id) {
+        let changes = match (&event, self.active_thread_id()) {
             (ThreadBufferedEvent::Request(request), Some(thread_id)) => match request.as_ref() {
                 ServerRequest::FileChangeRequestApproval { params, .. } => {
                     self.thread_file_change_changes(thread_id, &params.turn_id, &params.item_id)
@@ -35,6 +35,7 @@ impl App {
         match (changes, event) {
             (Some(changes), ThreadBufferedEvent::Request(request)) => {
                 if self
+                    .threads
                     .pending_app_server_requests
                     .contains_server_request(request.as_ref())
                 {
@@ -65,7 +66,7 @@ impl App {
                 grant_root: params.grant_root,
             },
         );
-        if self.startup_protected_input_boundary && !self.chat_widget.has_active_view() {
+        if self.startup_protected_input_boundary && !self.chat_widget.has_active_modal() {
             self.startup_pending_protected_request = true;
         }
     }

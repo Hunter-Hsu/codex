@@ -6,6 +6,7 @@ use std::process::Stdio;
 
 #[cfg(windows)]
 use codex_protocol::permissions::FileSystemPath;
+use codex_protocol::permissions::FileSystemPolicyProjection;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 #[cfg(windows)]
 use codex_protocol::permissions::FileSystemSpecialPath;
@@ -62,7 +63,9 @@ pub(super) fn editor_directory(
     file_system_policy: &FileSystemSandboxPolicy,
     cwd: &Path,
 ) -> Result<PathBuf> {
-    let writable_roots = file_system_policy.get_writable_roots_with_cwd(cwd);
+    let writable_roots = file_system_policy
+        .resolve_for_enforcement(cwd, FileSystemPolicyProjection::Native)?
+        .writable_roots;
     #[cfg(windows)]
     let windows_temporary_roots = if !file_system_policy.has_full_disk_write_access()
         && file_system_policy.entries.iter().any(|entry| {
@@ -294,14 +297,13 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn run_editor_returns_updated_content() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempdir().unwrap();
         let script_path = dir.path().join("edit.sh");
-        fs::write(&script_path, "#!/bin/sh\nprintf \"edited\" > \"$1\"\n").unwrap();
-        let mut perms = fs::metadata(&script_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script_path, perms).unwrap();
+        codex_utils_cargo_bin::write_executable(
+            &script_path,
+            "#!/bin/sh\nprintf \"edited\" > \"$1\"\n",
+        )
+        .unwrap();
 
         let cmd = vec![script_path.to_string_lossy().to_string()];
         let policy = FileSystemSandboxPolicy::read_only();

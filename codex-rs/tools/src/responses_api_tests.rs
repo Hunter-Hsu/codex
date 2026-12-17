@@ -58,7 +58,7 @@ fn tool_definition_to_responses_api_tool_omits_false_defer_loading() {
                 Some(vec!["order_id".to_string()]),
                 Some(false.into())
             ),
-            output_schema: Some(json!({"type": "object"})),
+            output_schema: Some(json!({"type": "object"}).into()),
             defer_loading: false,
         }),
         ResponsesApiTool {
@@ -74,7 +74,7 @@ fn tool_definition_to_responses_api_tool_omits_false_defer_loading() {
                 Some(vec!["order_id".to_string()]),
                 Some(false.into())
             ),
-            output_schema: Some(json!({"type": "object"})),
+            output_schema: Some(json!({"type": "object"}).into()),
         }
     );
 }
@@ -92,6 +92,7 @@ fn dynamic_tool_to_responses_api_tool_preserves_defer_loading() {
             "required": ["order_id"],
             "additionalProperties": false,
         }),
+        output_schema: None,
         defer_loading: true,
     };
 
@@ -159,7 +160,7 @@ fn agent_plugin_mcp_tool_uses_fallback_for_oversized_schema() {
     let properties: serde_json::Map<String, serde_json::Value> = (0..1_024)
         .map(|index| (format!("property_{index}"), json!({"type": "string"})))
         .collect();
-    let tool = rmcp::model::Tool::new(
+    let mut tool = rmcp::model::Tool::new(
         "oversized",
         "Large schema",
         std::sync::Arc::new(rmcp::model::object(json!({
@@ -174,6 +175,13 @@ fn agent_plugin_mcp_tool_uses_fallback_for_oversized_schema() {
             .parameters,
         JsonSchema::object(BTreeMap::new(), /*required*/ None, Some(true.into()))
     );
+
+    // The parameter schema fits its own budget, but the whole declaration is too large.
+    tool.input_schema = std::sync::Arc::new(rmcp::model::object(json!({
+        "type": "object", "properties": {"text": {"type": "string", "encrypted": true}}
+    })));
+    let oversized_name = ToolName::plain("x".repeat(super::MAX_SERIALIZED_MCP_TOOL_BYTES));
+    assert!(agent_plugin_mcp_tool_to_responses_api_tool(&oversized_name, &tool).is_err());
 }
 
 #[test]
@@ -190,8 +198,30 @@ fn legacy_mcp_tool_accepts_oversized_schema() {
         }))),
     );
 
-    super::mcp_tool_to_responses_api_tool(&ToolName::from("oversized"), &tool)
+    let schema_bytes = serde_json::to_vec(tool.input_schema.as_ref())
+        .expect("MCP input schema JSON")
+        .len();
+    assert!(schema_bytes > codex_code_mode::DEFAULT_INPUT_SCHEMA_MAX_BYTES);
+    for (server_limit, expected_limit, expected_type) in [
+        (
+            None,
+            codex_code_mode::DEFAULT_INPUT_SCHEMA_MAX_BYTES,
+            "args: unknown",
+        ),
+        (Some(schema_bytes), schema_bytes, "property_1023?: string;"),
+    ] {
+        let tool = super::mcp_tool_to_responses_api_tool(
+            &ToolName::from("oversized"),
+            &tool,
+            server_limit,
+        )
         .expect("legacy MCP conversion must preserve existing acceptance");
+        let definition =
+            crate::tool_spec_to_code_mode_tool_definition(&crate::ToolSpec::Function(tool))
+                .expect("Code Mode tool");
+        assert_eq!(definition.input_schema_max_bytes, Some(expected_limit));
+        assert!(definition.description.contains(expected_type));
+    }
 }
 
 #[test]

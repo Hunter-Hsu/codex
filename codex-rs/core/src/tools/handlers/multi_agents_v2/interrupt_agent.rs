@@ -1,106 +1,132 @@
 use super::analytics::ToolCallAnalytics;
 use super::*;
+use crate::agent::api::AgentTarget;
+use crate::tools::context::FunctionToolOutput;
 use crate::tools::handlers::multi_agents_spec::create_interrupt_agent_tool_v2;
-use codex_protocol::error::CodexErrorDetails;
+use crate::tools::handlers::multi_agents_spec::create_stop_agent_tool;
+use codex_otel::SubagentStopAction;
 use codex_tools::ToolSpec;
 
-pub(crate) struct Handler;
+#[derive(Clone, Copy)]
+pub(crate) enum Handler {
+    Interrupt,
+    Stop,
+}
+
+impl Handler {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Interrupt => "interrupt_agent",
+            Self::Stop => "stop_agent",
+        }
+    }
+}
 
 impl ToolExecutor<ToolInvocation> for Handler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain("interrupt_agent")
+        ToolName::plain(self.name())
     }
 
     fn spec(&self) -> ToolSpec {
-        create_interrupt_agent_tool_v2()
+        match self {
+            Self::Interrupt => create_interrupt_agent_tool_v2(),
+            Self::Stop => create_stop_agent_tool(),
+        }
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
-            let mut analytics =
-                ToolCallAnalytics::new(&invocation, CollabAgentTool::InterruptAgent);
-            let result = handle_interrupt_agent(invocation, &mut analytics).await;
+            let tool = match self {
+                Self::Interrupt => CollabAgentTool::InterruptAgent,
+                Self::Stop => CollabAgentTool::CloseAgent,
+            };
+            let mut analytics = ToolCallAnalytics::new(&invocation, tool);
+            let result = handle_interrupt_agent(*self, invocation, &mut analytics).await;
             analytics.finish(&result);
-            result.map(boxed_tool_output)
+            result
         })
     }
 }
 
 async fn handle_interrupt_agent(
+    action: Handler,
     invocation: ToolInvocation,
     analytics: &mut ToolCallAnalytics,
-) -> Result<InterruptAgentResult, FunctionCallError> {
+) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     let ToolInvocation {
         session,
-        turn,
+        step_context,
         payload,
         call_id,
         ..
     } = invocation;
+    let turn = step_context.turn.clone();
     let arguments = function_arguments(payload)?;
     let args: InterruptAgentArgs = parse_arguments(&arguments)?;
     let agent_id = resolve_agent_target(&session, &turn, &args.target).await?;
     analytics.set_receiver(agent_id);
-    let receiver_agent = session
+    let accepted = |status: Option<&AgentStatus>| {
+        turn.session_telemetry.record_multi_agent_stop_accepted(
+            session.session_id(),
+            agent_id,
+            &call_id,
+            match action {
+                Handler::Interrupt => SubagentStopAction::Interrupt,
+                Handler::Stop => SubagentStopAction::Stop,
+            },
+            status,
+        );
+        match action {
+            Handler::Interrupt => agent_tool_output(
+                action.name(),
+                InterruptAgentResult {
+                    previous_status: status.cloned().unwrap_or(AgentStatus::NotFound),
+                },
+            ),
+            Handler::Stop => {
+                boxed_tool_output(FunctionToolOutput::from_text(String::new(), Some(true)))
+            }
+        }
+    };
+    if matches!(action, Handler::Stop)
+        && session.thread_id == agent_id
+        && let Some(stop) = &step_context.worker_self_stop
+    {
+        session
+            .ensure_stoppable_worker(&turn.session_source)
+            .map_err(|err| collab_v2_agent_error(agent_id, err))?;
+        stop.requested.get_or_init(|| ());
+        return Ok(accepted(Some(&AgentStatus::Running)));
+    }
+    let snapshot = session
         .services
         .agent_control
-        .ensure_agent_known(agent_id)
-        .map_err(|err| collab_agent_error(agent_id, err))?;
-    if receiver_agent
-        .agent_path
-        .as_ref()
-        .is_some_and(AgentPath::is_root)
-    {
-        return Err(FunctionCallError::RespondToModel(
-            "root is not a spawned agent".to_string(),
-        ));
-    }
-    if agent_id == session.thread_id {
-        return Err(FunctionCallError::RespondToModel(
-            "an agent cannot interrupt itself; return your result and let the parent interrupt you if needed"
-                .to_string(),
-        ));
-    }
-    let receiver_agent_path = receiver_agent.agent_path.clone().ok_or_else(|| {
+        .interrupt(
+            session.thread_id,
+            AgentTarget::Id(agent_id),
+            turn.multi_agent_version,
+        )
+        .await
+        .map_err(|err| collab_v2_agent_error(agent_id, err))?;
+    let agent_path = snapshot.metadata().agent_path.clone().ok_or_else(|| {
         FunctionCallError::RespondToModel("target agent is missing an agent_path".to_string())
     })?;
-    let status = session.services.agent_control.get_status(agent_id).await;
-    let result = match session
-        .services
-        .agent_control
-        .interrupt_agent(agent_id)
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(err)
-            if matches!(
-                err.details(),
-                CodexErrorDetails::ThreadNotFound(_) | CodexErrorDetails::InternalAgentDied
-            ) =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(collab_agent_error(agent_id, err)),
-    };
-    result?;
+    let output = accepted(snapshot.status());
     emit_sub_agent_activity(
         &session,
         &turn,
         SubAgentActivityItem {
-            id: call_id,
+            model: None,
+            reasoning_effort: None,
+            id: call_id.into(),
             agent_thread_id: agent_id,
-            agent_path: receiver_agent_path,
+            agent_path,
             kind: SubAgentActivityKind::Interrupted,
         },
     )
     .await;
 
-    Ok(InterruptAgentResult {
-        previous_status: status,
-    })
+    Ok(output)
 }
 
 impl CoreToolRuntime for Handler {
@@ -118,22 +144,4 @@ struct InterruptAgentArgs {
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct InterruptAgentResult {
     pub(crate) previous_status: AgentStatus,
-}
-
-impl ToolOutput for InterruptAgentResult {
-    fn log_output(&self) -> String {
-        tool_output_json_text(self, "interrupt_agent")
-    }
-
-    fn success_for_logging(&self) -> bool {
-        true
-    }
-
-    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(call_id, payload, self, Some(true), "interrupt_agent")
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        tool_output_code_mode_result(self, "interrupt_agent")
-    }
 }

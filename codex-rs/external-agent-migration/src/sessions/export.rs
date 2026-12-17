@@ -105,7 +105,10 @@ pub(super) fn rollout_items_from_messages(messages: Vec<ConversationMessage>) ->
                 let turn_id = format!("external-import-turn-{user_turn_count}");
                 items.push(RolloutItem::EventMsg(EventMsg::TurnStarted(
                     TurnStartedEvent {
+                        turn_attribution: None,
                         turn_id: turn_id.clone(),
+                        client_turn_id: None,
+                        root_turn_id: None,
                         trace_id: None,
                         started_at,
                         model_context_window: None,
@@ -132,6 +135,8 @@ pub(super) fn rollout_items_from_messages(messages: Vec<ConversationMessage>) ->
                 last_model_visible_tokens = approx_tokens_from_byte_count_i64(response_item_bytes);
                 items.push(RolloutItem::EventMsg(EventMsg::AgentMessage(
                     AgentMessageEvent {
+                        file_environment: None,
+                        moderation: None,
                         message: message.text.clone(),
                         phase: None,
                         memory_citation: None,
@@ -155,6 +160,8 @@ pub(super) fn rollout_items_from_messages(messages: Vec<ConversationMessage>) ->
 
 fn external_session_imported_marker_item() -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+        file_environment: None,
+        moderation: None,
         message: EXTERNAL_SESSION_IMPORTED_MARKER.to_string(),
         phase: None,
         memory_citation: None,
@@ -165,10 +172,16 @@ fn external_session_imported_marker_item() -> RolloutItem {
 
 fn response_item(message: ConversationMessage) -> ResponseItem {
     let content = match message.role {
-        MessageRole::Assistant => ContentItem::OutputText { text: message.text },
+        MessageRole::Assistant => ContentItem::OutputText {
+            annotations: None,
+            logprobs: None,
+            text: message.text,
+        },
         MessageRole::User => ContentItem::InputText { text: message.text },
     };
     ResponseItem::Message {
+        status: None,
+        encrypted_content: None,
         id: None,
         role: match message.role {
             MessageRole::Assistant => "assistant".to_string(),
@@ -192,6 +205,7 @@ fn token_count_item(last_model_visible_tokens: i64) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TokenCount(TokenCountEvent {
         info: Some(TokenUsageInfo {
             total_token_usage: usage.clone(),
+            last_usage_includes_reasoning: None,
             last_token_usage: usage,
             model_context_window: None,
         }),
@@ -205,7 +219,9 @@ fn turn_complete_item(
     completed_at: Option<i64>,
 ) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
+        root_turn_id: None,
         turn_id,
+        client_turn_id: None,
         last_agent_message: None,
         error: None,
         started_at,
@@ -218,7 +234,7 @@ fn turn_complete_item(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codex_app_server_protocol::ThreadItem;
+    use codex_app_server_protocol::ThreadItemPayload;
     use codex_app_server_protocol::build_turns_from_rollout_items;
     use serde_json::Value as JsonValue;
     use std::path::Path;
@@ -249,15 +265,17 @@ mod tests {
         assert_eq!(turns[0].items.len(), 2);
         assert_eq!(turns[1].items.len(), 2);
         assert_eq!(
-            turns[1].items[1],
-            ThreadItem::AgentMessage {
+            turns[1].item_payloads().next_back(),
+            Some(&ThreadItemPayload::AgentMessage {
+                file_environment: None,
+                moderation: None,
                 id: "item-4".into(),
                 text: EXTERNAL_SESSION_IMPORTED_MARKER.into(),
                 phase: None,
                 memory_citation: None,
                 delivery: None,
                 questions: None,
-            }
+            })
         );
     }
 
@@ -283,8 +301,10 @@ mod tests {
 
         assert_eq!(turns.len(), 1);
         assert_eq!(
-            turns[0].items.last(),
-            Some(&ThreadItem::AgentMessage {
+            turns[0].item_payloads().next_back(),
+            Some(&ThreadItemPayload::AgentMessage {
+                file_environment: None,
+                moderation: None,
                 id: "item-3".into(),
                 text: EXTERNAL_SESSION_IMPORTED_MARKER.into(),
                 phase: None,
@@ -298,7 +318,10 @@ mod tests {
             .iter()
             .rev()
             .find_map(|item| match item {
-                RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => Some(event),
+                RolloutItem::EventMsg {
+                    event: EventMsg::TurnComplete(event),
+                    ..
+                } => Some(event),
                 _ => None,
             });
         assert_eq!(
@@ -342,8 +365,14 @@ mod tests {
             .rollout_items
             .iter()
             .filter(|item| match item {
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) => event.message == request,
-                RolloutItem::EventMsg(EventMsg::AgentMessage(event)) => event.message == answer,
+                RolloutItem::EventMsg {
+                    event: EventMsg::UserMessage(event),
+                    ..
+                } => event.message == request,
+                RolloutItem::EventMsg {
+                    event: EventMsg::AgentMessage(event),
+                    ..
+                } => event.message == answer,
                 _ => false,
             })
             .count();
@@ -432,7 +461,10 @@ mod tests {
             .expect("load")
             .expect("session");
         let imported_user_message = imported.rollout_items.iter().find_map(|item| match item {
-            RolloutItem::EventMsg(EventMsg::UserMessage(event)) => Some(event.message.as_str()),
+            RolloutItem::EventMsg {
+                event: EventMsg::UserMessage(event),
+                ..
+            } => Some(event.message.as_str()),
             _ => None,
         });
 
@@ -527,7 +559,10 @@ mod tests {
             .rollout_items
             .iter()
             .find_map(|item| match item {
-                RolloutItem::EventMsg(EventMsg::TokenCount(event)) => event.info.clone(),
+                RolloutItem::EventMsg {
+                    event: EventMsg::TokenCount(event),
+                    ..
+                } => event.info.clone(),
                 _ => None,
             })
             .expect("token count event");

@@ -25,6 +25,7 @@ use codex_external_agent_migration::sessions::detect_imported_cla_session_connec
 use codex_external_agent_migration::sessions::prepare_validated_session_import_with_metadata_mode;
 use codex_external_agent_migration::sessions::record_completed_session_imports;
 use codex_models_manager::manager::RefreshStrategy;
+use codex_prompts::render_model_instructions;
 use codex_protocol::ThreadId;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::BaseInstructionsProvenance;
@@ -32,8 +33,9 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
+use codex_rollout::RolloutImageMode;
 use codex_rollout::RolloutItem;
-use codex_rollout::is_persisted_rollout_item;
+use codex_rollout::into_persisted_rollout_items;
 use codex_thread_store::AppendThreadItemsParams;
 use codex_thread_store::CreateThreadParams;
 use codex_thread_store::PersistContext;
@@ -404,7 +406,6 @@ impl ExternalAgentSessionImporter {
                 ConfigOverrides {
                     cwd: Some(cwd),
                     codex_linux_sandbox_exe: self.arg0_paths.codex_linux_sandbox_exe.clone(),
-                    main_execve_wrapper_exe: self.arg0_paths.main_execve_wrapper_exe.clone(),
                     ..Default::default()
                 },
             )
@@ -432,12 +433,23 @@ impl ExternalAgentSessionImporter {
                     format!("failed to load imported session config: {err}"),
                 )
             })?;
-        let models_manager = self.thread_manager.get_models_manager();
+        let originator = codex_login::default_client::originator().value;
+        let models_manager = self.thread_manager.models_manager_for_config(&config);
+        let models_manager = models_manager
+            .for_originator(&originator)
+            .unwrap_or(models_manager);
+        // A pinned model skips discovery. Load its destination cache without fetching or
+        // replacing a provider response that is already in memory.
+        if models_manager.refreshed_model_catalog().is_none() {
+            models_manager
+                .list_models(RefreshStrategy::Offline, config.http_client_factory())
+                .await;
+        }
         let model = models_manager
             .get_default_model(
                 &config.model,
                 /*allow_provider_model_fallback*/ false,
-                RefreshStrategy::Offline,
+                RefreshStrategy::InMemory,
                 config.http_client_factory(),
             )
             .await;
@@ -455,6 +467,9 @@ impl ExternalAgentSessionImporter {
         };
         let now = Utc::now();
         let create_params = CreateThreadParams {
+            attached_thread: false,
+            creator_user_id: None,
+            creator_account_id: None,
             session_id: thread_id.into(),
             thread_id,
             extra_config: None,
@@ -462,12 +477,12 @@ impl ExternalAgentSessionImporter {
             parent_thread_id: None,
             source: source.clone(),
             thread_source: None,
-            originator: codex_login::default_client::originator().value,
+            originator,
             base_instructions: BaseInstructions {
                 text: config
                     .base_instructions
                     .clone()
-                    .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
+                    .unwrap_or_else(|| render_model_instructions(&model_info)),
                 provenance: Some(config.base_instructions_provenance.clone().unwrap_or_else(
                     || {
                         if config.base_instructions.is_some() {
@@ -486,20 +501,29 @@ impl ExternalAgentSessionImporter {
             multi_agent_version: Some(MultiAgentVersion::V1),
             history_mode: ThreadHistoryMode::Legacy,
             history_base: None,
+            last_inherited_turn_id: None,
+            inherited_history_visibility: Default::default(),
             subagent_history_start_ordinal: None,
-            initial_window_id: uuid::Uuid::now_v7().to_string(),
+            initial_window_id: codex_protocol::ContextWindowId::new_uuid_v7(),
             metadata: ThreadPersistenceMetadata {
                 cwd: Some(cwd.clone()),
                 model_provider: model_provider.clone(),
                 memory_mode,
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         };
-        rollout_items.retain(|item| is_persisted_rollout_item(item, ThreadHistoryMode::Legacy));
+        rollout_items = into_persisted_rollout_items(rollout_items, ThreadHistoryMode::Legacy);
         let (created_at, updated_at) = rollout_items
             .iter()
             .filter_map(|item| match item {
-                RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => event.started_at,
-                RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => event.completed_at,
+                RolloutItem::EventMsg {
+                    event: EventMsg::TurnStarted(event),
+                    ..
+                } => event.started_at,
+                RolloutItem::EventMsg {
+                    event: EventMsg::TurnComplete(event),
+                    ..
+                } => event.completed_at,
                 _ => None,
             })
             .fold(None, |chronology: Option<(i64, i64)>, timestamp| {

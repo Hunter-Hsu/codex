@@ -64,7 +64,7 @@ use rmcp::model::MetaObject;
 use rmcp::model::PrimitiveSchemaDefinition;
 use rmcp::model::RequestMetaObject;
 use rmcp::model::ServerCapabilities;
-use rmcp::model::ServerInfo;
+use rmcp::model::ServerConfig;
 use rmcp::model::ServerRequest as McpServerRequest;
 use rmcp::model::Tool;
 use rmcp::model::ToolAnnotations;
@@ -127,6 +127,7 @@ enum StrictReviewScenario {
     ManagedGuardianDisabled,
     ManagedReviewerForbidden,
     AppReviewerUser,
+    ToolReviewerUser,
     AppReviewerNoncanonicalId,
     AppReviewerSpoofedId,
     AppReviewerSpoofedAction,
@@ -149,6 +150,7 @@ impl StrictReviewScenario {
             | Self::ManagedGuardianDisabled
             | Self::ManagedReviewerForbidden
             | Self::AppReviewerUser
+            | Self::ToolReviewerUser
             | Self::AppReviewerNoncanonicalId
             | Self::AppReviewerSpoofedId
             | Self::AppReviewerSpoofedAction
@@ -200,6 +202,7 @@ async fn assert_standard_form_elicitation_round_trip(
             thread_id: fixture.thread_id.clone(),
             turn_id: Some(fixture.turn_id.clone()),
             server_name: "codex_apps".to_string(),
+            environment_id: None,
             request: McpServerElicitationRequest::Form {
                 meta: None,
                 message: ELICITATION_MESSAGE.to_string(),
@@ -246,6 +249,7 @@ async fn mcp_server_openai_form_elicitation_round_trip() -> Result<()> {
             thread_id: fixture.thread_id.clone(),
             turn_id: Some(fixture.turn_id.clone()),
             server_name: "codex_apps".to_string(),
+            environment_id: None,
             request: McpServerElicitationRequest::OpenAiForm {
                 meta: None,
                 message: OPENAI_FORM_MESSAGE.to_string(),
@@ -285,6 +289,7 @@ async fn mcp_server_openai_elicitation_form_round_trip() -> Result<()> {
             thread_id: fixture.thread_id.clone(),
             turn_id: Some(fixture.turn_id.clone()),
             server_name: "codex_apps".to_string(),
+            environment_id: None,
             request: McpServerElicitationRequest::OpenAiElicitationForm {
                 meta: Some(json!({ "example/request": "template-picker" })),
                 message: OPENAI_FORM_MESSAGE.to_string(),
@@ -316,6 +321,7 @@ async fn mcp_server_openai_elicitation_form_round_trip() -> Result<()> {
 #[test_case(Review::ManagedGuardianDisabled; "managed_guardian_disabled")]
 #[test_case(Review::ManagedReviewerForbidden; "managed_reviewer_forbidden")]
 #[test_case(Review::AppReviewerUser; "app_reviewer_user")]
+#[test_case(Review::ToolReviewerUser; "tool_reviewer_user")]
 #[test_case(Review::AppReviewerNoncanonicalId; "app_reviewer_noncanonical_id")]
 #[test_case(Review::AppReviewerSpoofedId; "app_reviewer_spoofed_id")]
 #[test_case(Review::AppReviewerSpoofedAction; "app_reviewer_spoofed_action")]
@@ -521,6 +527,7 @@ async fn initialize_websocket_client(
                 version: "0.1.0".to_string(),
             },
             capabilities: Some(InitializeCapabilities {
+                required_human_approval: false,
                 experimental_api: true,
                 extensions: supports_openai_form_elicitation
                     .then(|| HashMap::from([("openai/form".to_string(), serde_json::json!({}))])),
@@ -608,6 +615,7 @@ async fn start_elicitation_services(
 
 struct ElicitationRoundTripFixture {
     mcp: TestAppServer,
+    _codex_home: TempDir,
     response_mock: ResponseMock,
     _responses_server: wiremock::MockServer,
     scenario: ElicitationScenario,
@@ -651,6 +659,15 @@ impl ElicitationRoundTripFixture {
                     ) {
                         config.insert(
                             format!("apps.{CONNECTOR_ID}.approvals_reviewer"),
+                            json!("user"),
+                        );
+                    } else if strict == Review::ToolReviewerUser {
+                        config.insert(
+                            format!("apps.{CONNECTOR_ID}.approvals_reviewer"),
+                            json!("auto_review"),
+                        );
+                        config.insert(
+                            format!("apps.{CONNECTOR_ID}.tools.{TOOL_NAME}.approvals_reviewer"),
                             json!("user"),
                         );
                     } else if strict == Review::AppDefaultReviewerUser {
@@ -792,6 +809,7 @@ impl ElicitationRoundTripFixture {
 
         Ok(Self {
             mcp,
+            _codex_home: codex_home,
             response_mock,
             _responses_server: responses_server,
             scenario,
@@ -916,13 +934,22 @@ impl ElicitationRoundTripFixture {
                     "connector_id": CONNECTOR_ID,
                     "connector_name": CONNECTOR_NAME,
                     "connected_account_email": CONNECTED_ACCOUNT_EMAIL,
-                    "tool_description": "Confirm a calendar action.",
                     "annotations": {
                         "destructive_hint": false,
                         "open_world_hint": false,
                         "read_only_hint": true,
                     },
                 }),
+            );
+            assert!(
+                guardian_request
+                    .message_input_texts("user")
+                    .iter()
+                    .any(|text| {
+                        text.starts_with("<guardian_tool_descriptions>")
+                            && text.contains("Confirm a calendar action.")
+                            && text.ends_with("</guardian_tool_descriptions>")
+                    })
             );
         }
 
@@ -1037,8 +1064,8 @@ impl ServerHandler for ElicitationAppsMcpServer {
         Ok(self.get_info())
     }
 
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(rmcp::model::ProtocolVersion::V_2025_06_18)
     }
 
@@ -1363,12 +1390,15 @@ fn openai_elicitation_form_schema() -> Value {
     })
 }
 
+const REFERENCE: i64 = 9_007_199_254_740_993;
+
 fn sep1034_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "name": {"type": "string", "default": "John Doe"},
             "age": {"type": "integer", "default": 30},
+            "reference": {"type": "integer", "minimum": REFERENCE, "maximum": REFERENCE, "default": REFERENCE},
             "score": {"type": "number", "default": 95.5},
             "status": {
                 "type": "string",
@@ -1385,6 +1415,7 @@ fn sep1034_defaults() -> Value {
     json!({
         "name": "John Doe",
         "age": 30,
+        "reference": REFERENCE,
         "score": 95.5,
         "status": "active",
         "verified": true,

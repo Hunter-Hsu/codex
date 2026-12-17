@@ -10,8 +10,8 @@ NORMAL
     1. Named
   › 2. alpha beta
        alpha gamma
-                                                                   Vim: Normal
-  enter submit   ctrl + ] skip   ⌥ + ↓ main prompt
+                                                                        NORMAL
+  enter submit   ⌃] skip   ⇧→ main prompt
 
 SEARCH
 • Queued follow-up inputs
@@ -22,5 +22,5 @@ SEARCH
   › 2. alpha beta
        alpha gamma
        /gamma
-                                                                   Vim: Normal
-  enter submit   ctrl + ] skip   ⌥ + ↓ main prompt
+                                                                        NORMAL
+  enter submit   ⌃] skip   ⇧→ main prompt

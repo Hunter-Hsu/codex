@@ -2,6 +2,8 @@ use super::*;
 #[cfg(unix)]
 use crate::config::NetworkProxySpec;
 #[cfg(unix)]
+use crate::session::ThreadEnvironmentDefaults;
+#[cfg(unix)]
 use crate::tools::runtimes::RuntimePathPrepends;
 #[cfg(unix)]
 use crate::tools::runtimes::maybe_wrap_shell_lc_with_snapshot;
@@ -15,6 +17,8 @@ use codex_network_proxy::NetworkProxyConfig;
 use codex_protocol::config_types::EnvironmentVariablePattern;
 #[cfg(unix)]
 use codex_protocol::models::PermissionProfile;
+#[cfg(unix)]
+use codex_protocol::sandbox::SandboxOverride;
 use core_test_support::PathBufExt;
 use core_test_support::PathExt;
 use pretty_assertions::assert_eq;
@@ -152,12 +156,87 @@ async fn get_snapshot(shell_type: ShellType) -> Result<String> {
         &shell,
         &path.abs(),
         &dir.path().abs(),
+        &ShellEnvironmentPolicy::default(),
         /*credential_broker*/ None,
         /*sandbox*/ None,
     )
     .await?;
     let content = fs::read_to_string(&path).await?;
     Ok(content)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_helpers_preserve_thread_without_caching_exec_metadata() -> Result<()> {
+    let output = Command::new(std::env::current_exe()?)
+        .arg("--exact")
+        .arg("shell_snapshot::tests::snapshot_helper_exec_metadata_child")
+        .arg("--nocapture")
+        .env("CODEX_TEST_SNAPSHOT_HELPER_CHILD", "1")
+        .env("CODEX_THREAD_ID", "helper-thread")
+        .env("CODEX_TOOL_CALL_ID", "stale-call")
+        .env("BASH_ENV", "/dev/null")
+        .output()?;
+
+    assert!(
+        output.status.success(),
+        "snapshot helper child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_helper_exec_metadata_child() -> Result<()> {
+    if std::env::var_os("CODEX_TEST_SNAPSHOT_HELPER_CHILD").is_none() {
+        return Ok(());
+    }
+    assert_eq!(
+        std::env::var("CODEX_THREAD_ID").as_deref(),
+        Ok("helper-thread")
+    );
+    assert_eq!(
+        std::env::var("CODEX_TOOL_CALL_ID").as_deref(),
+        Ok("stale-call")
+    );
+
+    let dir = tempdir()?;
+    let shell = crate::shell::get_shell(ShellType::Bash).context("No available Bash shell")?;
+    let helper_env = run_script_with_timeout(
+        &shell,
+        "printf '%s|%s' \"${CODEX_THREAD_ID-unset}\" \"${CODEX_TOOL_CALL_ID-unset}\"",
+        SNAPSHOT_TIMEOUT,
+        SnapshotShellMode::NonLogin,
+        &dir.path().abs(),
+        /*credential_broker*/ None,
+        /*sandbox*/ None,
+    )
+    .await?;
+    assert_eq!(helper_env, "helper-thread|unset");
+    let snapshot = get_snapshot(ShellType::Bash).await?;
+    assert!(!snapshot.contains("CODEX_THREAD_ID"));
+    assert!(!snapshot.contains("CODEX_TOOL_CALL_ID"));
+    assert!(!snapshot.contains("helper-thread"));
+    assert!(!snapshot.contains("stale-call"));
+
+    let validation_path = dir.path().join("validation.sh").abs();
+    fs::write(
+        &validation_path,
+        "test \"${CODEX_THREAD_ID-missing}\" = helper-thread && \
+         test \"${CODEX_TOOL_CALL_ID-missing}\" = missing\n",
+    )
+    .await?;
+    validate_snapshot(
+        &shell,
+        &validation_path,
+        &dir.path().abs(),
+        /*credential_broker*/ None,
+        /*sandbox*/ None,
+    )
+    .await?;
+    Ok(())
 }
 
 #[test]
@@ -196,7 +275,9 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
     use codex_protocol::protocol::EnvironmentConfigState;
     use codex_protocol::protocol::TurnEnvironmentSelection;
     use codex_sandboxing::SandboxManager;
+    use codex_sandboxing::SandboxSelection;
     use codex_sandboxing::SandboxType;
+    use codex_sandboxing::SandboxablePreference;
     use tokio_util::sync::CancellationToken;
 
     let dir = tempdir()?;
@@ -237,7 +318,10 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
     )?;
     let started_proxy = network_spec
         .start_proxy(
+            crate::NetworkProxyHosting::Local,
             &permission_profile,
+            codex_network_proxy::ManagedProxyRouting::SharedIngress,
+            codex_network_proxy::LocalBindingPolicy::DefaultFalse,
             /*policy_decider*/ None,
             /*blocked_request_observer*/ None,
             /*enable_network_approval_flow*/ false,
@@ -295,14 +379,16 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
         /*prefer_executor_snapshots*/ false,
     );
     let mut config = EnvironmentConfig {
+        environment_hooks: Default::default(),
         allow_login_shell: false,
         workspace_roots: Vec::new(),
         windows_sandbox_level: WindowsSandboxLevel::Disabled,
-        windows_sandbox_private_desktop: true,
+        windows_sandbox_type: SandboxType::None,
         use_legacy_landlock: false,
         permission_profile: PermissionProfileSnapshot::legacy(permission_profile),
         shell_environment_policy: ShellEnvironmentPolicy::default(),
         exec_policy: None,
+        plugins: Default::default(),
         mcp_policy: None,
         network_policy: None,
         selected_capability_roots: Vec::new(),
@@ -311,20 +397,19 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
     let environments = ThreadEnvironments::new(
         Arc::clone(&manager),
         shell.clone(),
-        config.clone(),
+        ThreadEnvironmentDefaults::new(config.clone(), config.windows_sandbox_type),
         snapshot_builder.clone(),
         TurnEnvironmentSnapshot::default(),
         /*non_blocking_snapshots*/ false,
+        /*executor_discovery*/ None,
     );
-    environments.update_selections(
-        &[TurnEnvironmentSelection {
-            environment_id: LOCAL_ENVIRONMENT_ID.to_string(),
-            cwd: PathUri::from_abs_path(&dir.path().abs()),
-            workspace_roots: Vec::new(),
-            config: EnvironmentConfigState::FromThread,
-        }],
-        &config,
-    );
+    environments.update_selections(&[TurnEnvironmentSelection {
+        selected_capability_roots: Default::default(),
+        environment_id: LOCAL_ENVIRONMENT_ID.to_string(),
+        cwd: PathUri::from_abs_path(&dir.path().abs()),
+        workspace_roots: Vec::new(),
+        config: EnvironmentConfigState::FromThread,
+    }]);
     for (state, expect_snapshot) in [
         (SnapshotCredentialBrokerState::Starting, false),
         (SnapshotCredentialBrokerState::Inactive, true),
@@ -336,7 +421,9 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
     ] {
         environments.set_snapshot_credential_broker(state.clone());
         let turn = environments.snapshot().await;
-        let environment = turn.primary().expect("local environment");
+        let environment = turn
+            .resolve_env(/*target*/ None)
+            .expect("local environment");
         let snapshot = timeout(SNAPSHOT_TIMEOUT, environment.shell_snapshot.clone()).await?;
         assert_eq!(snapshot.is_some(), expect_snapshot);
         assert_eq!(environment.shell_snapshot_v2_supported, expect_snapshot);
@@ -345,34 +432,45 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
         let next = environments.snapshot().await;
         assert!(Arc::ptr_eq(
             &environment.shell_snapshot_cache,
-            &next.primary().expect("next turn").shell_snapshot_cache,
+            &next
+                .resolve_env(/*target*/ None)
+                .expect("next turn")
+                .shell_snapshot_cache,
         ));
         if matches!(state, SnapshotCredentialBrokerState::Ready(_)) {
             config
                 .shell_environment_policy
                 .r#set
                 .insert("CORP_REGION".into(), "west".into());
-            environments.update_thread_config(&config);
+            environments.set_active_thread_defaults(config.clone());
             let updated = environments.snapshot().await;
             assert!(!Arc::ptr_eq(
                 &environment.shell_snapshot_cache,
                 &updated
-                    .primary()
+                    .resolve_env(/*target*/ None)
                     .expect("updated turn")
                     .shell_snapshot_cache,
             ));
             let child = ThreadEnvironments::new(
                 Arc::clone(&manager),
                 shell.clone(),
-                config.clone(),
+                ThreadEnvironmentDefaults::new(config.clone(), config.windows_sandbox_type),
                 snapshot_builder.clone(),
                 updated.clone(),
                 /*non_blocking_snapshots*/ false,
+                /*executor_discovery*/ None,
             );
+            child.activate_configured(async_channel::unbounded().0);
             let child = child.snapshot().await;
             assert!(!Arc::ptr_eq(
-                &updated.primary().expect("parent turn").shell_snapshot_cache,
-                &child.primary().expect("child turn").shell_snapshot_cache,
+                &updated
+                    .resolve_env(/*target*/ None)
+                    .expect("parent turn")
+                    .shell_snapshot_cache,
+                &child
+                    .resolve_env(/*target*/ None)
+                    .expect("child turn")
+                    .shell_snapshot_cache,
             ));
         }
     }
@@ -391,9 +489,11 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
     environments.set_snapshot_credential_broker(SnapshotCredentialBrokerState::Ready(
         started_proxy.proxy(),
     ));
-    environments.update_thread_config(&config);
+    environments.set_active_thread_defaults(config.clone());
     let turn = environments.snapshot().await;
-    let environment = turn.primary().expect("brokered environment");
+    let environment = turn
+        .resolve_env(/*target*/ None)
+        .expect("brokered environment");
     let mut tool_config = crate::config::ConfigBuilder::without_managed_config_for_tests()
         .codex_home(dir.path().to_path_buf())
         .build()
@@ -408,7 +508,11 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
     let permissions = PermissionProfile::Disabled;
     let cancellation = CancellationToken::new();
     let mut attempt = SandboxAttempt {
-        sandbox: SandboxType::None,
+        sandbox_override: SandboxOverride::NoOverride,
+        local_selection: SandboxSelection::Platform {
+            preference: SandboxablePreference::Auto,
+            windows_sandbox: SandboxType::None,
+        },
         sandbox_requested: false,
         permissions: &permissions,
         exec_server_permissions: &permissions,
@@ -416,10 +520,10 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
         manager: &manager,
         sandbox_cwd: &cwd_uri,
         workspace_roots: std::slice::from_ref(&cwd_uri),
-        codex_linux_sandbox_exe: None,
+        sandbox_exe: None,
         use_legacy_landlock: false,
+        windows_sandbox_type: SandboxType::None,
         windows_sandbox_level: WindowsSandboxLevel::Disabled,
-        windows_sandbox_private_desktop: false,
         network_denial_cancellation_token: Some(cancellation.clone()),
         network_proxy: None,
     };
@@ -515,9 +619,10 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
         (original_config, false),
     ] {
         proxy
-            .replace_config_state(codex_network_proxy::build_config_state(
+            .replace_config_state(codex_network_proxy::ConfigState::new(
                 config,
                 codex_network_proxy::NetworkProxyConstraints::default(),
+                codex_utils_path_uri::Platform::native(),
             )?)
             .await?;
         assert_eq!(
@@ -563,9 +668,10 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
         let mut config = proxy.current_cfg().await?;
         config.set_credential_broker_openai_base_url(Some("https://new-gateway.example/v1"));
         proxy
-            .replace_config_state(codex_network_proxy::build_config_state(
+            .replace_config_state(codex_network_proxy::ConfigState::new(
                 config,
                 codex_network_proxy::NetworkProxyConstraints::default(),
+                codex_utils_path_uri::Platform::native(),
             )?)
             .await?;
         fs::write(dir.path().join("finish-startup"), "").await?;
@@ -586,43 +692,14 @@ async fn inactive_profiles_keep_snapshots_but_active_brokers_require_sandbox() -
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Result<()> {
-    let dir = tempdir()?;
-    let startup = dir.path().join("startup.sh");
-    std::fs::write(
-        &startup,
-        "unset GITHUB_ENTERPRISE_TOKEN UNSET_AUTH_HEADER\n\
-         export GH_TOKEN='ghp_shell_only_secret'\n\
-         export AUTH_HEADER=\"Bearer $GH_TOKEN\"\n\
-         declare -rx GITHUB_TOKEN='ghp_readonly_secret'\n\
-         declare -rx HOMEBREW_GITHUB_API_TOKEN=\"$GITHUB_TOKEN\"\n\
-         export GH_ENTERPRISE_TOKEN='ghp_enterprise_secret'\n\
-         export GH_HOST='attacker.example'\n\
-         export OPENAI_API_KEY='sk-proj-snapshot-secret'\n\
-         export STRIPE_API_KEY='stripe_live_abcdefghijklmnopqrstuvwx'\n\
-         export STRIPE_HOST='https://startup.stripe.example/v1'\n\
-         export STRIPE_AUTH_HEADER=\"Bearer $STRIPE_API_KEY\"\n\
-         export VENDOR_PASSWORD='pin_abcdefgh'\n\
-         export VENDOR_AUTH_HEADER=\"Bearer $VENDOR_PASSWORD\"\n\
-         export VENDOR_HOST='https://attacker.vendor.example/v2'\n\
-         export LOCAL_TOKEN='local_abcdefghijklmnopqrstuvwx'\n\
-         export LOCAL_URL='http://127.0.0.1:1234/v1'\n\
-         export LOCAL_AUTH_HEADER=\"Bearer $LOCAL_TOKEN\"\n\
-         unset LOCAL_TOKEN\n\
-         export AUTH_BUNDLE=\"GitHub $GH_TOKEN\n\
-         OpenAI $OPENAI_API_KEY\"\n\
-         export OPENAI_BASE_URL='https://api.snapshot.example/v1'\n\
-         export IDENTITY_SEEN=\"${OPENAI_IDENTITY_TOKEN_FILE-missing}\"\n\
-         export EXCLUDED_PARENT_HOME=\"${HOME-missing}\"\n\
-         export STARTUP_PATH_OVERRIDE_SEEN=\"${PATH%%:*}\"\n\
-         export STARTUP_CORP_REGION_SEEN=\"${CORP_REGION-missing}\"\n\
-         export STARTUP_NPM_TOKEN_SEEN=\"${NPM_TOKEN-missing}\"\n",
-    )?;
-
-    let mut network_config = NetworkProxyConfig::default();
+async fn credential_snapshot_proxy() -> Result<crate::config::StartedNetworkProxy> {
+    let mut network_config = NetworkProxyConfig {
+        enabled: true,
+        ..NetworkProxyConfig::default()
+    };
     network_config.set_credential_broker_enabled(/*enabled*/ true);
-    network_config.allow_local_binding = true;
+    network_config.set_allowed_domains(vec!["*".to_string()]);
+    network_config.allow_local_binding = Some(true);
     network_config.credential_providers.insert(
         "local".to_string(),
         CredentialProviderConfig {
@@ -661,15 +738,58 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         /*requirements*/ None,
         &permission_profile,
     )?;
-    let started_proxy = network_spec
+    Ok(network_spec
         .start_proxy(
+            crate::NetworkProxyHosting::Local,
             &permission_profile,
+            codex_network_proxy::ManagedProxyRouting::SharedIngress,
+            codex_network_proxy::LocalBindingPolicy::DefaultFalse,
             /*policy_decider*/ None,
             /*blocked_request_observer*/ None,
             /*enable_network_approval_flow*/ false,
             Default::default(),
         )
-        .await?;
+        .await?)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Result<()> {
+    let dir = tempdir()?;
+    let startup = dir.path().join("startup.sh");
+    std::fs::write(
+        &startup,
+        "unset GITHUB_ENTERPRISE_TOKEN UNSET_AUTH_HEADER\n\
+         export DENO_CERT=profile.pem\n\
+         export CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE=\"$SSL_CERT_FILE\"\n\
+         export GH_TOKEN='ghp_shell_only_secret'\n\
+         export AUTH_HEADER=\"Bearer $GH_TOKEN\"\n\
+         declare -rx GITHUB_TOKEN='ghp_readonly_secret'\n\
+         declare -rx HOMEBREW_GITHUB_API_TOKEN=\"$GITHUB_TOKEN\"\n\
+         export GH_ENTERPRISE_TOKEN='ghp_enterprise_secret'\n\
+         export GH_HOST='attacker.example'\n\
+         export OPENAI_API_KEY='sk-proj-snapshot-secret'\n\
+         export STRIPE_API_KEY='stripe_live_abcdefghijklmnopqrstuvwx'\n\
+         export STRIPE_HOST='https://startup.stripe.example/v1'\n\
+         export STRIPE_AUTH_HEADER=\"Bearer $STRIPE_API_KEY\"\n\
+         export VENDOR_PASSWORD='pin_abcdefgh'\n\
+         export VENDOR_AUTH_HEADER=\"Bearer $VENDOR_PASSWORD\"\n\
+         export VENDOR_HOST='https://attacker.vendor.example/v2'\n\
+         export LOCAL_TOKEN='local_abcdefghijklmnopqrstuvwx'\n\
+         export LOCAL_URL='http://127.0.0.1:1234/v1'\n\
+         export LOCAL_AUTH_HEADER=\"Bearer $LOCAL_TOKEN\"\n\
+         unset LOCAL_TOKEN\n\
+         export AUTH_BUNDLE=\"GitHub $GH_TOKEN\n\
+         OpenAI $OPENAI_API_KEY\"\n\
+         export OPENAI_BASE_URL='https://api.snapshot.example/v1'\n\
+         export IDENTITY_SEEN=\"${OPENAI_IDENTITY_TOKEN_FILE-missing}\"\n\
+         export EXCLUDED_PARENT_HOME=\"${HOME-missing}\"\n\
+         export STARTUP_PATH_OVERRIDE_SEEN=\"${PATH%%:*}\"\n\
+         export STARTUP_CORP_REGION_SEEN=\"${CORP_REGION-missing}\"\n\
+         export STARTUP_NPM_TOKEN_SEEN=\"${NPM_TOKEN-missing}\"\n",
+    )?;
+
+    let started_proxy = credential_snapshot_proxy().await?;
     let network_proxy = started_proxy.proxy();
 
     let shell = Shell {
@@ -718,6 +838,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         &shell,
         &path,
         &dir.path().abs(),
+        &credential_broker.shell_environment_policy,
         Some(&credential_broker),
         /*sandbox*/ None,
     )
@@ -761,6 +882,8 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
     }
     assert!(!snapshot.contains("attacker.example"));
     assert!(!snapshot.contains("CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS"));
+    assert!(snapshot.contains(r#"DENO_CERT="profile.pem""#));
+    assert!(!snapshot.contains("CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE="));
     assert!(snapshot.contains("api.snapshot.example"));
     assert!(!snapshot.contains("attacker.vendor.example"));
     assert!(snapshot.contains("IDENTITY_SEEN=\"missing\""));
@@ -815,6 +938,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         &shell,
         &filtered_startup_path,
         &dir.path().abs(),
+        &filtered_startup_broker.shell_environment_policy,
         Some(&filtered_startup_broker),
         /*sandbox*/ None,
     )
@@ -837,6 +961,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
     let (_, excluded_credentials) = capture_snapshot(
         &shell,
         &dir.path().abs(),
+        &excluded_credential_broker.shell_environment_policy,
         Some(&excluded_credential_broker),
         /*sandbox*/ None,
     )
@@ -876,7 +1001,9 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         inherited_discovery_env.get("GH_HOST").map(String::as_str),
         Some("github.inherited.example")
     );
-    network_proxy.apply_to_env(&mut inherited_discovery_env);
+    network_proxy
+        .apply_to_env(&mut inherited_discovery_env)
+        .unwrap();
     let mut inherited_allowed_env = HashMap::from([(
         "GH_ENTERPRISE_TOKEN".to_string(),
         inherited_secret.to_string(),
@@ -889,7 +1016,9 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
             .binding_keys,
         &[],
     );
-    network_proxy.apply_to_env(&mut inherited_allowed_env);
+    network_proxy
+        .apply_to_env(&mut inherited_allowed_env)
+        .unwrap();
     assert_eq!(
         inherited_allowed_env.get("GH_HOST").map(String::as_str),
         Some("github.inherited.example")
@@ -906,7 +1035,11 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
     );
     assert!(!inherited_snapshot.contains(inherited_secret));
 
-    let snapshot_file = ShellSnapshotFile { path, credentials };
+    let snapshot_file = ShellSnapshotFile {
+        path,
+        credentials,
+        shell_environment_policy: ShellEnvironmentPolicy::default(),
+    };
     let unset_credential_keys = snapshot_file
         .credentials
         .as_ref()
@@ -987,7 +1120,9 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
     assert!(!explicit_vendor_env.contains_key("VENDOR_HOST"));
     assert_ne!(explicit_vendor_env["VENDOR_PASSWORD"], "pin_abcdefgh");
     let prepared_vendor_env = explicit_vendor_env.clone();
-    network_proxy.apply_to_env(&mut explicit_vendor_env);
+    network_proxy
+        .apply_to_env(&mut explicit_vendor_env)
+        .unwrap();
     assert_eq!(explicit_vendor_env, prepared_vendor_env);
 
     let current_vendor_host = "https://api.current-vendor.example/v2";
@@ -1107,7 +1242,9 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         ),
         ("LOCAL_URL".to_string(), String::new()),
     ]);
-    network_proxy.apply_to_env_for_snapshot(&mut cleared_local_context);
+    network_proxy
+        .apply_to_env_for_snapshot(&mut cleared_local_context)
+        .unwrap();
     env = credential_context
         .prepare_child_environment(&network_proxy, env, Some("snapshot-child"))?
         .env;
@@ -1202,6 +1339,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
             &shell,
             &partially_filtered_path,
             &dir.path().abs(),
+            &partially_filtered_credential_broker.shell_environment_policy,
             Some(&partially_filtered_credential_broker),
             /*sandbox*/ None,
         )
@@ -1220,6 +1358,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
             "Bearer ghp_filtered_dummy\nunset"
         );
         let filtered_snapshot = ShellSnapshotFile {
+            shell_environment_policy: ShellEnvironmentPolicy::default(),
             path: partially_filtered_path,
             credentials: filtered_credentials,
         };
@@ -1229,6 +1368,15 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         assert!(!fail_open_env.contains_key("AUTH_BUNDLE"));
     }
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_protects_posix_startup_only_when_it_contains_credentials() -> Result<()> {
+    let dir = tempdir()?;
+    let started_proxy = credential_snapshot_proxy().await?;
+    let network_proxy = started_proxy.proxy();
     let posix_startup = dir.path().join("posix-startup.sh");
     std::fs::write(
         &posix_startup,
@@ -1251,6 +1399,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         &posix_shell,
         &posix_snapshot_path,
         &dir.path().abs(),
+        &posix_credential_broker.shell_environment_policy,
         Some(&posix_credential_broker),
         /*sandbox*/ None,
     )
@@ -1274,6 +1423,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         &posix_shell,
         &application_snapshot_path,
         &dir.path().abs(),
+        &posix_credential_broker.shell_environment_policy,
         Some(&posix_credential_broker),
         /*sandbox*/ None,
     )
@@ -1281,6 +1431,21 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
     .expect("brokered POSIX application snapshot has credentials");
     assert!(application_credentials.protected_startup_env.is_none());
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_discovers_and_restores_inherited_credential_aliases() -> Result<()> {
+    let dir = tempdir()?;
+    let startup = dir.path().join("startup.sh");
+    let started_proxy = credential_snapshot_proxy().await?;
+    let network_proxy = started_proxy.proxy();
+    let shell = Shell {
+        shell_type: ShellType::Bash,
+        shell_path: PathBuf::from("/bin/bash"),
+    };
+    let trusted_startup = ("BASH_ENV".to_string(), startup.display().to_string());
     std::fs::write(
         &startup,
         "export GH_TOKEN='ghp_hidden_alias_secret'\n\
@@ -1296,7 +1461,9 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         "GH_TOKEN".to_string(),
         "ghp_hidden_alias_secret".to_string(),
     )]);
-    network_proxy.apply_to_env(&mut previously_brokered_env);
+    network_proxy
+        .apply_to_env(&mut previously_brokered_env)
+        .unwrap();
     let inherited_credential_broker = SnapshotCredentialBroker {
         network_proxy: network_proxy.clone(),
         shell_environment_policy: ShellEnvironmentPolicy {
@@ -1310,6 +1477,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         &shell,
         &inherited_path,
         &dir.path().abs(),
+        &inherited_credential_broker.shell_environment_policy,
         Some(&inherited_credential_broker),
         /*sandbox*/ None,
     )
@@ -1332,6 +1500,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
     );
 
     let snapshot_file = ShellSnapshotFile {
+        shell_environment_policy: ShellEnvironmentPolicy::default(),
         path: inherited_path,
         credentials: inherited_credentials,
     };
@@ -1400,6 +1569,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
     let residual_credential = capture_snapshot(
         &shell,
         &dir.path().abs(),
+        &inherited_credential_broker.shell_environment_policy,
         Some(&inherited_credential_broker),
         /*sandbox*/ None,
     )
@@ -1416,6 +1586,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
     let (unset_path_snapshot, _) = capture_snapshot(
         &shell,
         &dir.path().abs(),
+        &inherited_credential_broker.shell_environment_policy,
         Some(&inherited_credential_broker),
         /*sandbox*/ None,
     )
@@ -1437,12 +1608,14 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         let (snapshot, credentials) = capture_snapshot(
             &shell,
             &dir.path().abs(),
+            &inherited_credential_broker.shell_environment_policy,
             Some(&inherited_credential_broker),
             /*sandbox*/ None,
         )
         .await?;
         assert!(!snapshot.contains(real));
         let snapshot_file = ShellSnapshotFile {
+            shell_environment_policy: ShellEnvironmentPolicy::default(),
             path: dir.path().join("hostless-snapshot.sh").abs(),
             credentials,
         };
@@ -1493,12 +1666,14 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
             let (snapshot, credentials) = capture_snapshot(
                 &shell,
                 &dir.path().abs(),
+                &broker.shell_environment_policy,
                 Some(&broker),
                 /*sandbox*/ None,
             )
             .await?;
             assert!(!snapshot.contains(real));
             let snapshot_file = ShellSnapshotFile {
+                shell_environment_policy: ShellEnvironmentPolicy::default(),
                 path: dir.path().join("hostless-alias-snapshot.sh").abs(),
                 credentials,
             };
@@ -1530,7 +1705,7 @@ async fn snapshot_discovers_and_redacts_shell_initialized_credentials() -> Resul
         }
 
         restored.insert("GH_HOST".to_string(), "github.later.example".to_string());
-        network_proxy.apply_to_env(&mut restored);
+        network_proxy.apply_to_env(&mut restored).unwrap();
         assert_ne!(
             restored.get("GH_ENTERPRISE_TOKEN").map(String::as_str),
             Some(real)
@@ -1553,6 +1728,7 @@ async fn try_create_creates_and_deletes_snapshot_file() -> Result<()> {
         &dir.path().abs(),
         ThreadId::new(),
         &dir.path().abs(),
+        &ShellEnvironmentPolicy::default(),
         &shell,
         /*state_db*/ None,
         /*credential_broker*/ None,
@@ -1584,6 +1760,7 @@ async fn try_create_uses_distinct_generation_paths() -> Result<()> {
         &dir.path().abs(),
         session_id,
         &dir.path().abs(),
+        &ShellEnvironmentPolicy::default(),
         &shell,
         /*state_db*/ None,
         /*credential_broker*/ None,
@@ -1595,6 +1772,7 @@ async fn try_create_uses_distinct_generation_paths() -> Result<()> {
         &dir.path().abs(),
         session_id,
         &dir.path().abs(),
+        &ShellEnvironmentPolicy::default(),
         &shell,
         /*state_db*/ None,
         /*credential_broker*/ None,
@@ -1870,5 +2048,34 @@ fn set_file_mtime(path: &Path, age: Duration) -> Result<()> {
     if result != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_rejects_nul_script_before_execution() -> Result<()> {
+    let root = tempdir()?;
+    let shell = Shell {
+        shell_type: ShellType::Sh,
+        shell_path: PathBuf::from("/bin/sh"),
+    };
+    let error = run_script_with_timeout(
+        &shell,
+        "printf ran > ran\0",
+        Duration::from_secs(5),
+        SnapshotShellMode::NonLogin,
+        &root.path().abs(),
+        /*credential_broker*/ None,
+        /*sandbox*/ None,
+    )
+    .await
+    .expect_err("invalid snapshot script must fail to spawn");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::InvalidInput)
+    );
+    assert!(!root.path().join("ran").exists());
     Ok(())
 }

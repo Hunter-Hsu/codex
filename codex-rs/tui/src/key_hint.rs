@@ -11,24 +11,36 @@
 //! `is_plain_text_key_event` gives searchable pickers a shared boundary between
 //! text input and navigation commands.
 //!
-//! It also supplies rendering helpers that convert bindings into styled
-//! `ratatui::text::Span` values for UI hint display.
+//! Rendering helpers emphasize each complete shortcut uniformly, including its separators.
+//! Plain-text uses share the same compact labels.
 
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
+use ratatui::style::Color;
 use ratatui::style::Style;
 use ratatui::text::Span;
+use std::hash::Hash;
+use std::hash::Hasher;
 
-#[cfg(test)]
-const ALT_PREFIX: &str = "⌥ + ";
-#[cfg(all(not(test), target_os = "macos"))]
-const ALT_PREFIX: &str = "⌥ + ";
-#[cfg(all(not(test), not(target_os = "macos")))]
-const ALT_PREFIX: &str = "alt + ";
-const CTRL_PREFIX: &str = "ctrl + ";
-const SHIFT_PREFIX: &str = "shift + ";
+#[cfg(any(test, target_os = "macos"))]
+const MODIFIER_LABELS: [(KeyModifiers, &str); 4] = [
+    (KeyModifiers::CONTROL, "⌃"),
+    (KeyModifiers::SHIFT, "⇧"),
+    (KeyModifiers::ALT, "⌥"),
+    (KeyModifiers::SUPER, "⌘"),
+];
+#[cfg(not(any(test, target_os = "macos")))]
+const MODIFIER_LABELS: [(KeyModifiers, &str); 4] = [
+    #[cfg(target_os = "linux")]
+    (KeyModifiers::CONTROL, "^"),
+    #[cfg(not(target_os = "linux"))]
+    (KeyModifiers::CONTROL, "ctrl"),
+    (KeyModifiers::SHIFT, "shift"),
+    (KeyModifiers::ALT, "alt"),
+    (KeyModifiers::SUPER, "super"),
+];
 
 /// One concrete key event that can trigger a TUI action.
 ///
@@ -39,10 +51,24 @@ const SHIFT_PREFIX: &str = "shift + ";
 ///
 /// This does not model multi-key chords or partial matches; callers that need
 /// sequences must keep that state outside this type.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub(crate) struct KeyBinding {
     key: KeyCode,
     modifiers: KeyModifiers,
+    // Physical identity is only for held keys. Shortcut matching uses the active layout.
+    base_key: Option<char>,
+}
+
+impl PartialEq for KeyBinding {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Hash for KeyBinding {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
 }
 
 /// A user-visible shortcut made from one key or a two-key chord.
@@ -56,6 +82,10 @@ pub(crate) enum ShortcutHint {
 }
 
 impl ShortcutHint {
+    pub(crate) fn spans(self) -> Vec<Span<'static>> {
+        vec![self.into()]
+    }
+
     pub(crate) fn display_label(self) -> String {
         match self {
             Self::Single(binding) => binding.display_label(),
@@ -77,13 +107,53 @@ impl From<KeyBinding> for ShortcutHint {
 }
 
 impl KeyBinding {
+    pub(crate) fn display_label(&self) -> String {
+        if self.key == KeyCode::BackTab {
+            return Self::new(KeyCode::Tab, self.modifiers | KeyModifiers::SHIFT).display_label();
+        }
+        let mut label = String::new();
+        for (modifier, name) in MODIFIER_LABELS {
+            if self.modifiers.contains(modifier) {
+                label.push_str(name);
+                if !matches!(name, "⌃" | "⇧" | "⌥" | "⌘" | "^") {
+                    label.push('+');
+                }
+            }
+        }
+        let key = match self.key {
+            #[cfg(test)]
+            KeyCode::Backspace => "backspace".to_string(),
+            #[cfg(test)]
+            KeyCode::Delete => "del".to_string(),
+            KeyCode::Enter => "enter".to_string(),
+            KeyCode::Char(' ') => "space".to_string(),
+            KeyCode::Up => "↑".to_string(),
+            KeyCode::Down => "↓".to_string(),
+            KeyCode::Left => "←".to_string(),
+            KeyCode::Right => "→".to_string(),
+            KeyCode::PageUp => "pgup".to_string(),
+            KeyCode::PageDown => "pgdn".to_string(),
+            _ => self.key.to_string().to_ascii_lowercase(),
+        };
+        label.push_str(&key);
+        label
+    }
+
     pub(crate) const fn new(key: KeyCode, modifiers: KeyModifiers) -> Self {
-        Self { key, modifiers }
+        Self {
+            key,
+            modifiers,
+            base_key: None,
+        }
     }
 
     pub(crate) fn from_event(event: KeyEvent) -> Self {
         let (key, modifiers) = normalize_key_parts(event.code, event.modifiers);
-        Self { key, modifiers }
+        Self {
+            key,
+            modifiers,
+            base_key: event.base_layout.map(|(ch, _)| ch),
+        }
     }
 
     pub fn is_press(&self, event: KeyEvent) -> bool {
@@ -104,27 +174,50 @@ impl KeyBinding {
         }
     }
 
-    pub(crate) fn display_label(&self) -> String {
-        let modifiers = modifiers_to_string(self.modifiers);
-        let key = match self.key {
-            KeyCode::Enter => "enter".to_string(),
-            KeyCode::Char(' ') => "space".to_string(),
-            KeyCode::Up => "↑".to_string(),
-            KeyCode::Down => "↓".to_string(),
-            KeyCode::Left => "←".to_string(),
-            KeyCode::Right => "→".to_string(),
-            KeyCode::PageUp => "pgup".to_string(),
-            KeyCode::PageDown => "pgdn".to_string(),
-            _ => self.key.to_string().to_ascii_lowercase(),
+    /// Return whether two events came from the same held key.
+    ///
+    /// Releasing Shift can change '%' into '5'. Prefer a reported base key on both events,
+    /// falling back to the active key and treating Tab and BackTab alike.
+    pub(crate) fn is_same_physical_key(self, other: Self) -> bool {
+        if let (Some(left), Some(right)) = (self.base_key, other.base_key) {
+            return left == right;
+        }
+        let physical_code = |binding: Self| match binding.normalized_parts().0 {
+            KeyCode::BackTab => KeyCode::Tab,
+            code => code,
         };
-        format!("{modifiers}{key}")
+        physical_code(self) == physical_code(other)
     }
+
+    pub(crate) fn spans(&self) -> Vec<Span<'static>> {
+        vec![self.into()]
+    }
+}
+
+/// The terminal can identify the physical Ctrl+C/D keys even when the active
+/// layout produces another character. Check the original modifiers because a
+/// shifted character can already have consumed Shift in `event.modifiers`.
+pub(crate) fn base_layout_shortcut(event: KeyEvent) -> Option<KeyEvent> {
+    let (KeyCode::Char(active), Some((base @ ('c' | 'd'), KeyModifiers::CONTROL))) =
+        (event.code, event.base_layout)
+    else {
+        return None;
+    };
+    (!active.is_ascii()).then_some(KeyEvent {
+        code: KeyCode::Char(base),
+        base_layout: None,
+        ..event
+    })
 }
 
 pub(crate) fn normalize_key_parts(
     key: KeyCode,
     mut modifiers: KeyModifiers,
 ) -> (KeyCode, KeyModifiers) {
+    if key == KeyCode::BackTab || (key == KeyCode::Tab && modifiers.contains(KeyModifiers::SHIFT)) {
+        modifiers.remove(KeyModifiers::SHIFT);
+        return (KeyCode::BackTab, modifiers);
+    }
     let KeyCode::Char(ch) = key else {
         return (key, modifiers);
     };
@@ -137,7 +230,32 @@ pub(crate) fn normalize_key_parts(
         modifiers.insert(KeyModifiers::SHIFT);
         return (KeyCode::Char(ch.to_ascii_lowercase()), modifiers);
     }
+    let (key, modifiers) = normalize_non_ascii_key_parts(key, modifiers);
     KeyBinding::new(key, modifiers).normalized_parts()
+}
+
+/// Give configured Unicode literals and terminal events the same scalar identity.
+/// ASCII and named-key aliases keep their existing configuration rules.
+pub(crate) fn normalize_non_ascii_key_parts(
+    key: KeyCode,
+    mut modifiers: KeyModifiers,
+) -> (KeyCode, KeyModifiers) {
+    if let KeyCode::Char(ch) = key
+        && !ch.is_ascii()
+        && ch.is_uppercase()
+    {
+        let mut lowercase = ch.to_lowercase();
+        if let Some(lower) = lowercase.next()
+            && lowercase.next().is_none()
+            && lower != ch
+            && !lower.is_ascii()
+        {
+            // A key contains one scalar. Never fold a Unicode key into an ASCII consent key.
+            modifiers.insert(KeyModifiers::SHIFT);
+            return (KeyCode::Char(lower), modifiers);
+        }
+    }
+    (key, modifiers)
 }
 
 fn c0_control_char_to_ctrl_char(ch: char) -> Option<char> {
@@ -171,9 +289,9 @@ impl KeyBindingListExt for [KeyBinding] {
 /// Searchable pickers use this to avoid stealing plain printable characters for
 /// navigation when the same character might be a valid query. For example, a
 /// list may bind `j` and `k` for movement, but a searchable list must let
-/// plain `j` update the query while still allowing `Ctrl+J` to move. Calling
-/// this after normalizing keybindings would blur that distinction and cause
-/// printable search input to disappear.
+/// plain `j` update the query while still allowing `Ctrl+J` or `Cmd+J` to move.
+/// Calling this after normalizing keybindings would blur that distinction and
+/// cause printable search input to disappear.
 pub(crate) fn is_plain_text_key_event(event: KeyEvent) -> bool {
     matches!(
         event,
@@ -184,6 +302,7 @@ pub(crate) fn is_plain_text_key_event(event: KeyEvent) -> bool {
         } if !ch.is_ascii_control()
             && !modifiers.contains(KeyModifiers::CONTROL)
             && !modifiers.contains(KeyModifiers::ALT)
+            && !modifiers.contains(KeyModifiers::SUPER)
     )
 }
 
@@ -207,20 +326,6 @@ pub(crate) const fn ctrl_alt(key: KeyCode) -> KeyBinding {
     KeyBinding::new(key, KeyModifiers::CONTROL.union(KeyModifiers::ALT))
 }
 
-fn modifiers_to_string(modifiers: KeyModifiers) -> String {
-    let mut result = String::new();
-    if modifiers.contains(KeyModifiers::CONTROL) {
-        result.push_str(CTRL_PREFIX);
-    }
-    if modifiers.contains(KeyModifiers::SHIFT) {
-        result.push_str(SHIFT_PREFIX);
-    }
-    if modifiers.contains(KeyModifiers::ALT) {
-        result.push_str(ALT_PREFIX);
-    }
-    result
-}
-
 impl From<KeyBinding> for Span<'static> {
     fn from(binding: KeyBinding) -> Self {
         (&binding).into()
@@ -239,7 +344,26 @@ impl From<ShortcutHint> for Span<'static> {
 }
 
 fn key_hint_style() -> Style {
-    Style::default().dim()
+    let preferred = match (
+        crate::terminal_palette::default_fg(),
+        crate::terminal_palette::default_bg(),
+    ) {
+        (Some(fg), Some(bg)) if crate::color::is_light(bg) => {
+            crate::terminal_palette::rgb_color(crate::color::blend(fg, bg, /*alpha*/ 0.85))
+        }
+        _ => Color::Reset,
+    };
+    Style::default()
+        .fg(crate::style::readable_color_on(
+            preferred, /*background*/ None,
+        ))
+        .bold()
+        .not_dim()
+}
+
+/// Emphasize the complete key label, including chords, alternatives, and literal punctuation.
+pub(crate) fn key_label_spans(label: &str) -> Vec<Span<'static>> {
+    vec![Span::styled(label.to_owned(), key_hint_style())]
 }
 
 pub(crate) fn has_ctrl_or_alt(mods: KeyModifiers) -> bool {
@@ -257,6 +381,10 @@ pub(crate) fn is_altgr(mods: KeyModifiers) -> bool {
 pub(crate) fn is_altgr(_mods: KeyModifiers) -> bool {
     false
 }
+
+#[cfg(test)]
+#[path = "key_hint_label_tests.rs"]
+mod label_tests;
 
 #[cfg(test)]
 mod tests {
@@ -289,6 +417,14 @@ mod tests {
         assert!(bindings.is_pressed(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
         assert!(bindings.is_pressed(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)));
         assert!(!bindings.is_pressed(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn super_char_event_is_not_plain_text() {
+        assert!(!is_plain_text_key_event(KeyEvent::new(
+            KeyCode::Char('j'),
+            KeyModifiers::SUPER,
+        )));
     }
 
     #[test]

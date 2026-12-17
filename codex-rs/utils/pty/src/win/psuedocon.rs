@@ -23,7 +23,6 @@ use super::WinChild;
 use crate::win::job::JobObject;
 use crate::win::procthreadattr::ProcThreadAttributeList;
 use anyhow::Error;
-use anyhow::bail;
 use anyhow::ensure;
 use filedescriptor::FileDescriptor;
 use filedescriptor::OwnedHandle;
@@ -36,7 +35,6 @@ use std::ffi::OsString;
 use std::io::Error as IoError;
 use std::mem;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
 use std::path::Path;
@@ -79,6 +77,10 @@ shared_library!(ConPtyFuncs,
     pub fn ClosePseudoConsole(hpc: HPCON),
 );
 
+shared_library!(ConPtyReleaseFuncs,
+    pub fn ReleasePseudoConsole(hpc: HPCON) -> HRESULT,
+);
+
 shared_library!(Ntdll,
     pub fn RtlGetVersion(
         version_info: *mut OSVERSIONINFOW
@@ -89,6 +91,8 @@ lazy_static! {
     static ref CONPTY: ConPtyFuncs = ConPtyFuncs::open(Path::new("kernel32.dll")).expect(
         "this system does not support conpty.  Windows 10 October 2018 or newer is required",
     );
+    static ref CONPTY_RELEASE: Option<ConPtyReleaseFuncs> =
+        ConPtyReleaseFuncs::open(Path::new("kernel32.dll")).ok();
 }
 
 pub fn conpty_supported() -> bool {
@@ -109,10 +113,9 @@ fn windows_build_number() -> Option<u32> {
 
 pub struct PsuedoCon {
     con: HPCON,
-    // CreatePseudoConsole borrows these pipe handles for the lifetime of the
-    // pseudoconsole, so we must keep owning them until ClosePseudoConsole.
-    _input: FileDescriptor,
-    _output: FileDescriptor,
+    // Retain the creation handles until a client has attached. Keeping the
+    // output write handle afterward would prevent the reader from seeing EOF.
+    creation_handles: Option<(FileDescriptor, FileDescriptor)>,
 }
 
 unsafe impl Send for PsuedoCon {}
@@ -146,8 +149,7 @@ impl PsuedoCon {
         );
         Ok(Self {
             con,
-            _input: input,
-            _output: output,
+            creation_handles: Some((input, output)),
         })
     }
 
@@ -163,7 +165,7 @@ impl PsuedoCon {
         Ok(())
     }
 
-    pub fn spawn_command(&self, cmd: CommandBuilder) -> anyhow::Result<WinChild> {
+    pub fn spawn_command(&mut self, cmd: CommandBuilder) -> anyhow::Result<WinChild> {
         let job = Arc::new(JobObject::create()?);
         let mut si: STARTUPINFOEXW = unsafe { mem::zeroed() };
         si.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -180,9 +182,7 @@ impl PsuedoCon {
         let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
 
         let (mut exe, mut cmdline) = build_cmdline(&cmd)?;
-        let cmd_os = OsString::from_wide(&cmdline);
-
-        let cwd = resolve_current_directory(&cmd);
+        let cwd = resolve_current_directory(&cmd)?;
         let mut env_block = build_environment_block(&cmd);
 
         let res = unsafe {
@@ -200,45 +200,46 @@ impl PsuedoCon {
             )
         };
         if res == 0 {
-            let err = IoError::last_os_error();
-            let msg = format!(
-                "CreateProcessW `{:?}` in cwd `{:?}` failed: {}",
-                cmd_os,
-                cwd.as_ref().map(|c| OsString::from_wide(c)),
-                err
-            );
-            log::error!("{msg}");
-            bail!("{msg}");
+            return Err(IoError::last_os_error().into());
         }
 
         let _main_thread = unsafe { OwnedHandle::from_raw_handle(pi.hThread as _) };
         let proc = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) };
 
+        self.creation_handles.take();
+        // Windows 11 24H2+ lets the console close its output after the last
+        // attached client exits, without terminating surviving descendants.
+        // Older Windows retains its existing ClosePseudoConsole-on-drop path.
+        if let Some(release) = CONPTY_RELEASE.as_ref() {
+            let result = unsafe { (release.ReleasePseudoConsole)(self.con) };
+            if result != S_OK {
+                log::warn!("failed to release pseudoconsole ownership: HRESULT {result}");
+            }
+        }
+
         Ok(WinChild::new(proc, job))
     }
 }
 
-fn resolve_current_directory(cmd: &CommandBuilder) -> Option<Vec<u16>> {
-    let home = cmd
-        .get_env("USERPROFILE")
-        .and_then(|path| Path::new(path).is_dir().then(|| path.to_owned()));
-    let cwd = cmd
-        .get_cwd()
-        .and_then(|path| Path::new(path).is_dir().then(|| path.to_owned()));
-    let dir = cwd.or(home)?;
+#[cfg(test)]
+#[path = "psuedocon_tests.rs"]
+mod lifecycle_tests;
 
-    let mut wide = Vec::new();
-    if Path::new(&dir).is_relative() {
-        if let Ok(current_dir) = env::current_dir() {
-            wide.extend(current_dir.join(&dir).as_os_str().encode_wide());
-        } else {
-            wide.extend(dir.encode_wide());
-        }
-    } else {
-        wide.extend(dir.encode_wide());
-    }
+fn resolve_current_directory(cmd: &CommandBuilder) -> anyhow::Result<Option<Vec<u16>>> {
+    let Some(dir) = cmd.get_cwd().map(OsString::as_os_str).or_else(|| {
+        cmd.get_env("USERPROFILE")
+            .filter(|path| Path::new(path).is_dir())
+    }) else {
+        return Ok(None);
+    };
+    ensure!(
+        !dir.encode_wide().any(|unit| unit == 0),
+        "working directory contains a NUL"
+    );
+    let dir = std::path::absolute(dir)?;
+    let mut wide: Vec<_> = dir.as_os_str().encode_wide().collect();
     wide.push(0);
-    Some(wide)
+    Ok(Some(wide))
 }
 
 fn build_environment_block(cmd: &CommandBuilder) -> Vec<u16> {

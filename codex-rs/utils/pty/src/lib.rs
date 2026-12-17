@@ -1,7 +1,18 @@
+mod child;
+pub use child::Child;
+mod child_command;
+pub use child_command::ChildStdin;
+pub use child_command::Command;
+pub use child_command::DescriptorPolicy;
+pub use child_command::ProcessMode;
+pub use child_command::SpawnFallback;
+#[cfg(target_os = "linux")]
+mod linux_fds;
 pub mod pipe;
 mod process;
 pub mod process_group;
 pub mod pty;
+pub use pty::ChildFds;
 #[cfg(test)]
 mod tests;
 #[cfg(unix)]
@@ -10,6 +21,20 @@ mod unix_io;
 mod win;
 #[cfg(windows)]
 mod windows_input;
+
+/// Attach process-owned descriptors to a standard command, only in its child.
+#[cfg(unix)]
+pub fn attach_fds(command: &mut std::process::Command, fds: &[i32]) {
+    use std::os::unix::process::CommandExt;
+    if fds.is_empty() {
+        return;
+    }
+    let fds = fds.to_vec();
+    // SAFETY: the child hook only uses async-signal-safe fcntl.
+    unsafe {
+        command.pre_exec(move || pty::make_fds_inheritable(&fds));
+    }
+}
 
 pub const DEFAULT_OUTPUT_BYTES_CAP: usize = 1024 * 1024;
 
@@ -47,3 +72,13 @@ pub use win::PsuedoCon;
 pub use win::conpty::RawConPty;
 #[cfg(windows)]
 pub use windows_input::WindowsTtyInputNormalizer;
+
+#[cfg(target_os = "linux")]
+mod spawn_helper;
+#[cfg(target_os = "linux")]
+mod spawn_helper_main;
+#[cfg(target_os = "linux")]
+pub use spawn_helper::init_spawn_helper;
+
+#[cfg(all(test, target_os = "linux"))]
+use tests::spawn_helper_tests;

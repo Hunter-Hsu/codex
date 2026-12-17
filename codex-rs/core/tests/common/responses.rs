@@ -1,10 +1,18 @@
 #![allow(clippy::unwrap_used)]
 
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::task::Context;
+use std::task::Poll;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use anyhow::Result;
 use base64::Engine;
 use codex_protocol::models::ContentItem;
@@ -13,9 +21,14 @@ use codex_protocol::openai_models::ModelsResponse;
 use futures::SinkExt;
 use futures::StreamExt;
 use serde_json::Value;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
+use tokio::io::ReadBuf;
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::extensions::ExtensionsConfig;
@@ -32,18 +45,29 @@ use wiremock::Respond;
 use wiremock::ResponseTemplate;
 use wiremock::http::HeaderName;
 use wiremock::http::HeaderValue;
+use wiremock::matchers::any;
+use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path_regex;
 
 #[derive(Debug, Clone)]
 pub struct ResponseMock {
     requests: Arc<Mutex<Vec<ResponsesRequest>>>,
+    request_log_updated: Arc<Notify>,
 }
 
 impl ResponseMock {
-    fn new() -> Self {
-        Self {
-            requests: Arc::new(Mutex::new(Vec::new())),
+    /// Wait for the matching request at zero-based `index`, even if it already arrived.
+    pub async fn wait_for_request(&self, index: usize) -> ResponsesRequest {
+        loop {
+            let notified = self.request_log_updated.notified();
+            let request = self.requests.lock().unwrap().get(index).cloned();
+            if let Some(request) = request {
+                // A panic in wiremock's connection task won't fail the waiting test.
+                validate_request_body_invariants(&request.0);
+                return request;
+            }
+            notified.await;
         }
     }
 
@@ -88,12 +112,27 @@ pub fn assert_root_turn(body: &Value, expected: Option<&str>) -> Result<()> {
     assert_turn_id(body, "root_turn_id", expected)
 }
 
-fn assert_turn_id(body: &Value, key: &str, expected: Option<&str>) -> Result<()> {
-    let metadata = &body["client_metadata"];
-    let payload = metadata["x-codex-turn-metadata"]
+pub fn canonical_turn_metadata(body: &Value) -> serde_json::Result<Value> {
+    let payload = body["client_metadata"]["x-codex-turn-metadata"]
         .as_str()
         .expect("canonical turn metadata");
-    let canonical: Value = serde_json::from_str(payload)?;
+    serde_json::from_str(payload)
+}
+
+/// A missing field means unknown. An empty list means there were no predecessors.
+#[track_caller]
+pub fn assert_predecessors(body: &Value, expected: Option<&[&str]>) -> Result<()> {
+    let metadata = canonical_turn_metadata(body)?;
+    assert_eq!(
+        metadata.get("predecessor_response_ids"),
+        expected.map(Value::from).as_ref()
+    );
+    Ok(())
+}
+
+fn assert_turn_id(body: &Value, key: &str, expected: Option<&str>) -> Result<()> {
+    let metadata = &body["client_metadata"];
+    let canonical = canonical_turn_metadata(body)?;
     let expected = expected.map(Value::from);
     let actual = (metadata.get(key), canonical.get(key));
     assert_eq!(actual, (expected.as_ref(), expected.as_ref()));
@@ -102,6 +141,32 @@ fn assert_turn_id(body: &Value, key: &str, expected: Option<&str>) -> Result<()>
 
 #[derive(Debug, Clone)]
 pub struct ResponsesRequest(wiremock::Request);
+
+pub async fn received_analytics_events(server: &MockServer, event_type: &str) -> Vec<Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|request| request.url.path() == "/codex/analytics-events/events")
+        .filter_map(|request| serde_json::from_slice::<Value>(&request.body).ok())
+        .flat_map(|payload| payload["events"].as_array().cloned().unwrap_or_default())
+        .filter(|event| event["event_type"] == event_type)
+        .collect()
+}
+
+pub async fn received_responses_requests(server: &MockServer) -> Vec<ResponsesRequest> {
+    server
+        .received_requests()
+        .await
+        .expect("wiremock request recording is enabled")
+        .into_iter()
+        .filter(|request| {
+            request.method.as_str() == "POST" && request.url.path().ends_with("/responses")
+        })
+        .map(ResponsesRequest)
+        .collect()
+}
 
 fn is_zstd_encoding(value: &str) -> bool {
     value
@@ -213,10 +278,10 @@ impl ResponsesRequest {
     }
 
     pub fn instructions_text(&self) -> String {
-        self.body_json()["instructions"]
-            .as_str()
-            .unwrap()
-            .to_string()
+        self.message_input_texts("developer")
+            .into_iter()
+            .next()
+            .expect("base instructions developer message")
     }
 
     /// Returns all `input_text` spans from `message` inputs for the provided role.
@@ -283,6 +348,22 @@ impl ResponsesRequest {
             .filter(|span| span.get("type").and_then(Value::as_str) == Some("input_audio"))
             .filter_map(|span| {
                 span.get("audio_url")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    /// Returns all `input_audio` `file_id` spans from `message` inputs for the provided role.
+    pub fn message_input_audio_file_ids(&self, role: &str) -> Vec<String> {
+        self.inputs_of_type("message")
+            .into_iter()
+            .filter(|item| item.get("role").and_then(Value::as_str) == Some(role))
+            .filter_map(|item| item.get("content").and_then(Value::as_array).cloned())
+            .flatten()
+            .filter(|span| span.get("type").and_then(Value::as_str) == Some("input_audio"))
+            .filter_map(|span| {
+                span.get("file_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
@@ -574,14 +655,40 @@ pub struct WebSocketConnectionConfig {
 
 pub struct WebSocketTestServer {
     uri: String,
+    response_gates: Arc<Mutex<HashMap<String, oneshot::Receiver<()>>>>,
+    optional_warmups: Arc<Mutex<HashSet<usize>>>,
     connections: Arc<Mutex<Vec<Vec<WebSocketRequest>>>>,
     handshakes: Arc<Mutex<Vec<WebSocketHandshake>>>,
     request_log_updated: Arc<Notify>,
+    closed_connections: watch::Receiver<usize>,
     shutdown: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl WebSocketTestServer {
+    /// Before connecting, allow this connection to skip its first scripted response
+    /// if the first request is a generation. The request log still contains only actual frames.
+    pub fn allow_skipping_warmup(&self, connection_index: usize) {
+        self.optional_warmups
+            .lock()
+            .unwrap()
+            .insert(connection_index);
+    }
+
+    /// Pause before the next matching event until the sender is released.
+    /// Install the gate before submitting the request that produces the event.
+    pub fn gate_response_event(&self, event: &Value) -> oneshot::Sender<()> {
+        let (release, gate) = oneshot::channel();
+        assert!(
+            self.response_gates
+                .lock()
+                .unwrap()
+                .insert(event.to_string(), gate)
+                .is_none()
+        );
+        release
+    }
+
     pub fn uri(&self) -> &str {
         &self.uri
     }
@@ -596,6 +703,50 @@ impl WebSocketTestServer {
             panic!("expected 1 connection, got {}", connections.len());
         }
         connections.first().cloned().unwrap_or_default()
+    }
+
+    pub async fn wait_for_connections(&self, expected: usize, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, async {
+            while self.connections.lock().unwrap().len() < expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Waits for the scripted warmup request to arrive before submitting a turn.
+    pub async fn wait_for_warmup(&self, connection_index: usize) -> Result<()> {
+        let warmup = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.wait_for_request(connection_index, /*request_index*/ 0),
+        )
+        .await
+        .with_context(|| format!("waiting for warmup on connection {connection_index}"))?;
+        assert_eq!(warmup.body["generate"], false);
+        Ok(())
+    }
+
+    /// Index generations independently of whether a startup warmup was sent.
+    pub async fn wait_for_generation(
+        &self,
+        connection_index: usize,
+        generation_index: usize,
+    ) -> Result<WebSocketRequest> {
+        let request = tokio::time::timeout(Duration::from_secs(10), async {
+            let first = self
+                .wait_for_request(connection_index, /*request_index*/ 0)
+                .await;
+            let offset = usize::from(first.body["generate"] == false);
+            self.wait_for_request(connection_index, generation_index + offset)
+                .await
+        })
+        .await
+        .with_context(|| {
+            format!("waiting for generation {generation_index} on connection {connection_index}")
+        })?;
+        assert!(request.body.get("generate").is_none());
+        Ok(request)
     }
 
     pub async fn wait_for_request(
@@ -617,6 +768,17 @@ impl WebSocketTestServer {
             }
             notified.await;
         }
+    }
+
+    /// Waits for the server to finish reading any frames preceding the socket close.
+    pub async fn wait_for_closed_connections(&self, expected: usize, timeout: Duration) -> bool {
+        let mut closed_connections = self.closed_connections.clone();
+        tokio::time::timeout(
+            timeout,
+            closed_connections.wait_for(|count| *count >= expected),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
     }
 
     pub fn handshakes(&self) -> Vec<WebSocketHandshake> {
@@ -695,20 +857,6 @@ impl ModelsMock {
 impl Match for ModelsMock {
     fn matches(&self, request: &wiremock::Request) -> bool {
         self.requests.lock().unwrap().push(request.clone());
-        true
-    }
-}
-
-impl Match for ResponseMock {
-    fn matches(&self, request: &wiremock::Request) -> bool {
-        self.requests
-            .lock()
-            .unwrap()
-            .push(ResponsesRequest(request.clone()));
-
-        // Enforce invariant checks on every request body captured by the mock.
-        // Panic on orphan tool outputs or calls to catch regressions early.
-        validate_request_body_invariants(request);
         true
     }
 }
@@ -796,6 +944,8 @@ pub fn ev_assistant_message(id: &str, text: &str) -> Value {
 
 pub fn user_message_item(text: &str) -> ResponseItem {
     ResponseItem::Message {
+        status: None,
+        encrypted_content: None,
         id: None,
         role: "user".to_string(),
         content: vec![ContentItem::InputText {
@@ -1051,12 +1201,7 @@ pub fn sse_response(body: String) -> ResponseTemplate {
 }
 
 pub async fn mount_response_once(server: &MockServer, response: ResponseTemplate) -> ResponseMock {
-    let (mock, response_mock) = base_mock();
-    mock.respond_with(response)
-        .up_to_n_times(1)
-        .mount(server)
-        .await;
-    response_mock
+    mount_response_once_match(server, any(), response).await
 }
 
 pub async fn mount_response_once_match<M>(
@@ -1065,30 +1210,53 @@ pub async fn mount_response_once_match<M>(
     response: ResponseTemplate,
 ) -> ResponseMock
 where
-    M: wiremock::Match + Send + Sync + 'static,
+    M: Match + 'static,
 {
-    let (mock, response_mock) = base_mock();
-    mock.and(matcher)
-        .respond_with(response)
+    let (mock, response_mock) = base_mock(matcher);
+    mock.respond_with(response)
         .up_to_n_times(1)
         .mount(server)
         .await;
     response_mock
 }
 
-fn base_mock() -> (MockBuilder, ResponseMock) {
-    let response_mock = ResponseMock::new();
-    let mock = Mock::given(method("POST"))
-        .and(path_regex(".*/(responses|guardian|guardian-classifier)$"))
-        .and(response_mock.clone());
-    (mock, response_mock)
+/// Choose a response from the decoded request, including compressed requests.
+pub async fn mount_response_handler(
+    server: &MockServer,
+    respond: impl Fn(ResponsesRequest) -> ResponseTemplate + Send + Sync + 'static,
+) -> ResponseMock {
+    let (mock, requests) = base_mock(any());
+    mock.respond_with(move |request: &wiremock::Request| {
+        respond(ResponsesRequest(request.clone()))
+    })
+    .mount(server)
+    .await;
+    requests
 }
 
-fn compact_mock() -> (MockBuilder, ResponseMock) {
-    let response_mock = ResponseMock::new();
+fn base_mock(matcher: impl Match + 'static) -> (MockBuilder, ResponseMock) {
+    let response_mock = ResponseMock {
+        requests: Arc::default(),
+        request_log_updated: Arc::default(),
+    };
+    let recorder = response_mock.clone();
     let mock = Mock::given(method("POST"))
-        .and(path_regex(".*/responses/compact$"))
-        .and(response_mock.clone());
+        .and(path_regex(".*/responses$"))
+        .and(move |request: &wiremock::Request| {
+            let matched = matcher.matches(request);
+            // Keep matches visible even if validation panics in wiremock's connection task.
+            if matched {
+                recorder
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .push(ResponsesRequest(request.clone()));
+                recorder.request_log_updated.notify_waiters();
+            }
+            // A fallback mock may still serve a rejected request.
+            validate_request_body_invariants(request);
+            matched
+        });
     (mock, response_mock)
 }
 
@@ -1102,137 +1270,13 @@ fn models_mock() -> (MockBuilder, ModelsMock) {
 
 pub async fn mount_sse_once_match<M>(server: &MockServer, matcher: M, body: String) -> ResponseMock
 where
-    M: wiremock::Match + Send + Sync + 'static,
+    M: Match + 'static,
 {
-    let (mock, response_mock) = base_mock();
-    mock.and(matcher)
-        .respond_with(sse_response(body))
-        .up_to_n_times(1)
-        .mount(server)
-        .await;
-    response_mock
+    mount_response_once_match(server, matcher, sse_response(body)).await
 }
 
 pub async fn mount_sse_once(server: &MockServer, body: String) -> ResponseMock {
-    let (mock, response_mock) = base_mock();
-    mock.respond_with(sse_response(body))
-        .up_to_n_times(1)
-        .mount(server)
-        .await;
-    response_mock
-}
-
-pub async fn mount_compact_json_once(server: &MockServer, body: serde_json::Value) -> ResponseMock {
-    mount_compact_response_once(
-        server,
-        ResponseTemplate::new(200)
-            .insert_header("content-type", "application/json")
-            .set_body_json(body),
-    )
-    .await
-}
-
-/// Mount a `/responses/compact` mock that mirrors the default remote compaction shape:
-/// keep user+developer messages from the request, drop assistant/tool artifacts, and append one
-/// compaction item carrying the provided summary text.
-pub async fn mount_compact_user_history_with_summary_once(
-    server: &MockServer,
-    summary_text: &str,
-) -> ResponseMock {
-    mount_compact_user_history_with_summary_sequence(server, vec![summary_text.to_string()]).await
-}
-
-/// Same as [`mount_compact_user_history_with_summary_once`], but for multiple compact calls.
-/// Each incoming compact request receives the next summary text in order.
-pub async fn mount_compact_user_history_with_summary_sequence(
-    server: &MockServer,
-    summary_texts: Vec<String>,
-) -> ResponseMock {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
-    #[derive(Debug)]
-    struct UserHistorySummaryResponder {
-        num_calls: AtomicUsize,
-        summary_texts: Vec<String>,
-    }
-
-    impl Respond for UserHistorySummaryResponder {
-        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
-            let call_num = self.num_calls.fetch_add(1, Ordering::SeqCst);
-            let summary_text = self
-                .summary_texts
-                .get(call_num)
-                .expect("missing summary text for compact request");
-            let body_bytes = decode_body_bytes(
-                &request.body,
-                request
-                    .headers
-                    .get("content-encoding")
-                    .and_then(|value| value.to_str().ok()),
-            );
-            let body_json: Value =
-                serde_json::from_slice(&body_bytes).expect("failed to parse compact request body");
-            let mut output = body_json
-                .get("input")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                // TODO(ccunningham): Update this mock to match future compaction model behavior:
-                // return user/developer/assistant messages since the last compaction item, then
-                // append a single newest compaction item.
-                // Match current remote compaction behavior: keep user/developer messages and
-                // omit assistant/tool history entries.
-                .filter(|item| {
-                    item.get("type").and_then(Value::as_str) == Some("message")
-                        && matches!(
-                            item.get("role").and_then(Value::as_str),
-                            Some("user") | Some("developer")
-                        )
-                })
-                .collect::<Vec<Value>>();
-            let compaction_turn_id = body_json["client_metadata"]["turn_id"].as_str();
-            // Match Responses API: generated compaction items inherit the compact request turn.
-            let mut compaction_item = serde_json::json!({
-                "type": "compaction",
-                "encrypted_content": summary_text,
-            });
-            if let Some(turn_id) = compaction_turn_id {
-                compaction_item["internal_chat_message_metadata_passthrough"] =
-                    serde_json::json!({ "turn_id": turn_id });
-            }
-            output.push(compaction_item);
-            ResponseTemplate::new(200)
-                .insert_header("content-type", "application/json")
-                .set_body_json(serde_json::json!({ "output": output }))
-        }
-    }
-
-    let num_calls = summary_texts.len();
-    let responder = UserHistorySummaryResponder {
-        num_calls: AtomicUsize::new(0),
-        summary_texts,
-    };
-    let (mock, response_mock) = compact_mock();
-    mock.respond_with(responder)
-        .up_to_n_times(num_calls as u64)
-        .expect(num_calls as u64)
-        .mount(server)
-        .await;
-    response_mock
-}
-
-pub async fn mount_compact_response_once(
-    server: &MockServer,
-    response: ResponseTemplate,
-) -> ResponseMock {
-    let (mock, response_mock) = compact_mock();
-    mock.respond_with(response)
-        .up_to_n_times(1)
-        .mount(server)
-        .await;
-    response_mock
+    mount_response_once(server, sse_response(body)).await
 }
 
 pub async fn mount_models_once(server: &MockServer, body: ModelsResponse) -> ModelsMock {
@@ -1297,6 +1341,19 @@ pub async fn start_mock_server() -> MockServer {
     server
 }
 
+/// Start a server for tests that serve Responses over HTTP/SSE only.
+/// A 404 on WebSocket upgrade triggers retries; 426 selects the HTTP fallback immediately.
+pub async fn start_sse_server() -> MockServer {
+    let server = start_mock_server().await;
+    Mock::given(method("GET"))
+        .and(path_regex(".*/responses$"))
+        .and(header("upgrade", "websocket"))
+        .respond_with(ResponseTemplate::new(426))
+        .mount(&server)
+        .await;
+    server
+}
+
 /// Starts a lightweight WebSocket server for `/v1/responses` tests.
 ///
 /// Each connection consumes a queue of request/event sequences. For each
@@ -1318,6 +1375,62 @@ pub async fn start_websocket_server(connections: Vec<Vec<Vec<Value>>>) -> WebSoc
 pub async fn start_websocket_server_with_headers(
     connections: Vec<WebSocketConnectionConfig>,
 ) -> WebSocketTestServer {
+    start_websocket_server_with_handshake_gate(connections, /*handshake_gate*/ None).await
+}
+
+// Gate only the handshake response, once tungstenite has validated the upgrade.
+struct GatedHandshakeStream {
+    stream: TcpStream,
+    upgrade: Arc<std::sync::atomic::AtomicBool>,
+    release: Option<Arc<Mutex<Option<oneshot::Receiver<()>>>>>,
+}
+
+impl AsyncRead for GatedHandshakeStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for GatedHandshakeStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.upgrade.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(release) = &self.release
+        {
+            let mut release = release.lock().unwrap();
+            if let Some(receiver) = release.as_mut() {
+                if Pin::new(receiver).poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                *release = None;
+            }
+            drop(release);
+            self.release = None;
+        }
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Hold the selected scripted connection's handshake until the test releases it.
+pub async fn start_websocket_server_with_handshake_gate(
+    connections: Vec<WebSocketConnectionConfig>,
+    handshake_gate: Option<(usize, oneshot::Receiver<()>)>,
+) -> WebSocketTestServer {
     let start = std::time::Instant::now();
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -1327,6 +1440,11 @@ pub async fn start_websocket_server_with_headers(
     let connections_log = Arc::new(Mutex::new(Vec::new()));
     let handshakes_log = Arc::new(Mutex::new(Vec::new()));
     let request_log_updated = Arc::new(Notify::new());
+    let response_gates = Arc::new(Mutex::new(HashMap::new()));
+    let gates = Arc::clone(&response_gates);
+    let optional_warmups = Arc::new(Mutex::new(HashSet::new()));
+    let warmups = Arc::clone(&optional_warmups);
+    let (closed_tx, closed_connections) = watch::channel(0);
     let requests = Arc::clone(&connections_log);
     let handshakes = Arc::clone(&handshakes_log);
     let request_log = Arc::clone(&request_log_updated);
@@ -1334,6 +1452,9 @@ pub async fn start_websocket_server_with_headers(
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
 
     let task = tokio::spawn(async move {
+        let handshake_gate =
+            handshake_gate.map(|(index, release)| (index, Arc::new(Mutex::new(Some(release)))));
+        let mut handlers = tokio::task::JoinSet::new();
         loop {
             let accept_res = tokio::select! {
                 _ = &mut shutdown_rx => return,
@@ -1354,6 +1475,15 @@ pub async fn start_websocket_server_with_headers(
                 continue;
             };
 
+            let release = handshake_gate.as_ref().and_then(|(index, release)| {
+                (*index == requests.lock().unwrap().len()).then(|| Arc::clone(release))
+            });
+            let upgrade = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stream = GatedHandshakeStream {
+                stream,
+                upgrade: Arc::clone(&upgrade),
+                release,
+            };
             if let Some(delay) = connection.accept_delay {
                 tokio::time::sleep(delay).await;
             }
@@ -1361,6 +1491,7 @@ pub async fn start_websocket_server_with_headers(
             let response_headers = connection.response_headers.clone();
             let handshake_log = Arc::clone(&handshakes);
             let callback = move |req: &Request, mut response: Response| {
+                upgrade.store(true, std::sync::atomic::Ordering::Relaxed);
                 let headers = req
                     .headers()
                     .iter()
@@ -1389,15 +1520,14 @@ pub async fn start_websocket_server_with_headers(
                 Ok(response)
             };
 
-            let mut ws_stream = match accept_hdr_async_with_config(
-                stream,
-                callback,
-                Some(websocket_accept_config()),
-            )
-            .await
-            {
-                Ok(ws) => ws,
-                Err(_) => continue,
+            let handshake =
+                accept_hdr_async_with_config(stream, callback, Some(websocket_accept_config()));
+            let mut ws_stream = tokio::select! {
+                _ = &mut shutdown_rx => return,
+                result = handshake => match result {
+                    Ok(ws) => ws,
+                    Err(_) => continue,
+                },
             };
             connections.lock().unwrap().pop_front();
 
@@ -1406,78 +1536,115 @@ pub async fn start_websocket_server_with_headers(
                 log.push(Vec::new());
                 log.len() - 1
             };
-            let close_after_requests = connection.close_after_requests;
-            for request_events in connection.requests {
-                let Some(Ok(message)) = ws_stream.next().await else {
-                    break;
-                };
-                if let Some(body) = parse_ws_request_body(message) {
-                    let mut log = requests.lock().unwrap();
-                    if let Some(connection_log) = log.get_mut(connection_index) {
-                        connection_log.push(WebSocketRequest { body });
-                        let request_index = connection_log.len() - 1;
-                        let request = &connection_log[request_index];
-                        let request_body = request.body_json();
-                        eprintln!(
-                            "[ws test server +{}ms] connection={} received request={} type={:?} role={:?} text={:?} data={:?}",
-                            start.elapsed().as_millis(),
-                            connection_index,
-                            request_index,
-                            request_body.get("type").and_then(Value::as_str),
-                            request_body
-                                .get("item")
-                                .and_then(|item| item.get("role"))
-                                .and_then(Value::as_str),
-                            request_body
-                                .get("item")
-                                .and_then(|item| item.get("content"))
-                                .and_then(Value::as_array)
-                                .and_then(|content| content.first())
-                                .and_then(|content| content.get("text"))
-                                .and_then(Value::as_str),
-                            request_body
-                                .get("item")
-                                .and_then(|item| item.get("content"))
-                                .and_then(Value::as_array)
-                                .and_then(|content| content.first())
-                                .and_then(|content| content.get("data"))
-                                .and_then(Value::as_str),
+            let requests = Arc::clone(&requests);
+            let request_log = Arc::clone(&request_log);
+            let gates = Arc::clone(&gates);
+            let optional_warmup = warmups.lock().unwrap().remove(&connection_index);
+            let closed_tx = closed_tx.clone();
+            handlers.spawn(async move {
+                let close_after_requests = connection.close_after_requests;
+                let mut response_complete = false;
+                let mut batches = VecDeque::from(connection.requests);
+                while !batches.is_empty() {
+                    let message = ws_stream.next().await;
+                    let Some(Ok(message)) = message else {
+                        break;
+                    };
+                    if let Some(body) = parse_ws_request_body(message) {
+                        let late_interrupt = response_complete && body["type"] == "response.interrupt";
+                        let mut log = requests.lock().unwrap();
+                        if let Some(connection_log) = log.get_mut(connection_index) {
+                            connection_log.push(WebSocketRequest { body });
+                            let request_index = connection_log.len() - 1;
+                            let request = &connection_log[request_index];
+                            let request_body = request.body_json();
+                            if optional_warmup
+                                && request_index == 0
+                                && request_body["type"] == "response.create"
+                                && request_body["generate"] != false
+                            {
+                                batches.pop_front();
+                            }
+                            eprintln!(
+                                "[ws test server +{}ms] connection={} received request={} type={:?} role={:?} text={:?} data={:?}",
+                                start.elapsed().as_millis(),
+                                connection_index,
+                                request_index,
+                                request_body.get("type").and_then(Value::as_str),
+                                request_body
+                                    .get("item")
+                                    .and_then(|item| item.get("role"))
+                                    .and_then(Value::as_str),
+                                request_body
+                                    .get("item")
+                                    .and_then(|item| item.get("content"))
+                                    .and_then(Value::as_array)
+                                    .and_then(|content| content.first())
+                                    .and_then(|content| content.get("text"))
+                                    .and_then(Value::as_str),
+                                request_body
+                                    .get("item")
+                                    .and_then(|item| item.get("content"))
+                                    .and_then(Value::as_array)
+                                    .and_then(|content| content.first())
+                                    .and_then(|content| content.get("data"))
+                                    .and_then(Value::as_str),
+                            );
+                        }
+                        request_log.notify_waiters();
+                        // A late interrupt cannot consume the next response's script.
+                        if late_interrupt {
+                            continue;
+                        }
+                    }
+
+                    let Some(request_events) = batches.pop_front() else {
+                        break;
+                    };
+                    eprintln!(
+                        "[ws test server +{}ms] connection={} sending batch_size={} event_types={:?} audio_data={:?}",
+                        start.elapsed().as_millis(),
+                        connection_index,
+                        request_events.len(),
+                        request_events
+                            .iter()
+                            .map(|event| event.get("type").and_then(Value::as_str))
+                            .collect::<Vec<_>>(),
+                        request_events
+                            .iter()
+                            .find_map(|event| event.get("delta").and_then(Value::as_str)),
+                    );
+                    for event in &request_events {
+                        let Ok(payload) = serde_json::to_string(event) else {
+                            continue;
+                        };
+                        let gate = gates.lock().unwrap().remove(&payload);
+                        if let Some(gate) = gate {
+                            let _ = gate.await;
+                        }
+                        if ws_stream.send(Message::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                        response_complete = matches!(
+                            event["type"].as_str(),
+                            Some("response.completed" | "response.incomplete" | "response.failed")
                         );
                     }
-                    request_log.notify_waiters();
                 }
 
-                eprintln!(
-                    "[ws test server +{}ms] connection={} sending batch_size={} event_types={:?} audio_data={:?}",
-                    start.elapsed().as_millis(),
-                    connection_index,
-                    request_events.len(),
-                    request_events
-                        .iter()
-                        .map(|event| event.get("type").and_then(Value::as_str))
-                        .collect::<Vec<_>>(),
-                    request_events
-                        .iter()
-                        .find_map(|event| event.get("delta").and_then(Value::as_str)),
-                );
-                for event in &request_events {
-                    let Ok(payload) = serde_json::to_string(event) else {
-                        continue;
-                    };
-                    if ws_stream.send(Message::Text(payload.into())).await.is_err() {
-                        break;
-                    }
+                if close_after_requests {
+                    let _ = ws_stream.close(None).await;
+                    closed_tx.send_modify(|count| *count += 1);
+                } else {
+                    std::future::pending::<()>().await;
                 }
-            }
-
-            if close_after_requests {
-                let _ = ws_stream.close(None).await;
-            } else {
-                let _ = shutdown_rx.await;
-                return;
-            }
+            });
 
             if connections.lock().unwrap().is_empty() {
+                tokio::select! {
+                    _ = &mut shutdown_rx => {},
+                    _ = handlers.join_all() => {},
+                }
                 return;
             }
         }
@@ -1485,9 +1652,12 @@ pub async fn start_websocket_server_with_headers(
 
     WebSocketTestServer {
         uri,
+        response_gates,
+        optional_warmups,
         connections: connections_log,
         handshakes: handshakes_log,
         request_log_updated,
+        closed_connections,
         shutdown: shutdown_tx,
         task,
     }
@@ -1573,7 +1743,7 @@ pub async fn mount_sse_sequence(server: &MockServer, bodies: Vec<String>) -> Res
         responses: bodies,
     };
 
-    let (mock, response_mock) = base_mock();
+    let (mock, response_mock) = base_mock(any());
     mock.respond_with(responder)
         .up_to_n_times(num_calls as u64)
         .expect(num_calls as u64)
@@ -1613,46 +1783,7 @@ pub async fn mount_response_sequence(
         responses,
     };
 
-    let (mock, response_mock) = base_mock();
-    mock.respond_with(responder)
-        .up_to_n_times(num_calls as u64)
-        .expect(num_calls as u64)
-        .mount(server)
-        .await;
-    response_mock
-}
-
-/// Mounts a sequence of responses for each POST to `/v1/responses/compact`.
-/// Panics if more requests are received than responses provided.
-pub async fn mount_compact_response_sequence(
-    server: &MockServer,
-    responses: Vec<ResponseTemplate>,
-) -> ResponseMock {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
-    struct SeqResponder {
-        num_calls: AtomicUsize,
-        responses: Vec<ResponseTemplate>,
-    }
-
-    impl Respond for SeqResponder {
-        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
-            let call_num = self.num_calls.fetch_add(1, Ordering::SeqCst);
-            self.responses
-                .get(call_num)
-                .expect("missing response for compact call")
-                .clone()
-        }
-    }
-
-    let num_calls = responses.len();
-    let responder = SeqResponder {
-        num_calls: AtomicUsize::new(0),
-        responses,
-    };
-
-    let (mock, response_mock) = compact_mock();
+    let (mock, response_mock) = base_mock(any());
     mock.respond_with(responder)
         .up_to_n_times(num_calls as u64)
         .expect(num_calls as u64)

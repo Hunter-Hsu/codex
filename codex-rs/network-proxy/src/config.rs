@@ -1,11 +1,18 @@
+mod standalone;
+
+pub use codex_network_policy_types::NetworkDomainPermission;
+pub use codex_network_policy_types::NetworkDomainPermissionEntry;
+pub use codex_network_policy_types::NetworkDomainPermissions;
+pub use codex_network_policy_types::NetworkUnixSocketPermission;
+pub use codex_network_policy_types::NetworkUnixSocketPermissions;
+pub use standalone::StaticNetworkProxyConfig;
+
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
-use serde::Deserializer;
 use serde::Serialize;
-use serde::Serializer;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -14,129 +21,56 @@ use std::path::Path;
 use tracing::warn;
 use url::Url;
 
+use crate::Platform;
 use crate::mitm_hook::MitmHookConfig;
 use crate::policy::normalize_host;
 
-/// Variant order encodes effective precedence for duplicate patterns:
-/// `None < Allow < Deny`, so deny wins over allow when entries conflict.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "lowercase")]
-pub enum NetworkDomainPermission {
-    None,
-    Allow,
-    Deny,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NetworkDomainPermissionEntry {
-    pub pattern: String,
-    pub permission: NetworkDomainPermission,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NetworkDomainPermissions {
-    pub entries: Vec<NetworkDomainPermissionEntry>,
-}
-
-impl Serialize for NetworkDomainPermissions {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.effective_entries()
-            .into_iter()
-            .map(|entry| (entry.pattern, entry.permission))
-            .collect::<BTreeMap<_, _>>()
-            .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for NetworkDomainPermissions {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let entries = BTreeMap::<String, NetworkDomainPermission>::deserialize(deserializer)?
-            .into_iter()
-            .map(|(pattern, permission)| NetworkDomainPermissionEntry {
-                pattern,
-                permission,
-            })
-            .collect();
-        Ok(Self { entries })
-    }
-}
-
-impl NetworkDomainPermissions {
-    fn effective_entries(&self) -> Vec<NetworkDomainPermissionEntry> {
-        let mut order = Vec::new();
-        let mut effective_permissions = BTreeMap::new();
-
-        for entry in &self.entries {
-            if !effective_permissions.contains_key(&entry.pattern) {
-                order.push(entry.pattern.clone());
-            }
-
-            let permission = effective_permissions
-                .entry(entry.pattern.clone())
-                .or_insert(entry.permission);
-            if entry.permission > *permission {
-                *permission = entry.permission;
-            }
-        }
-
-        order
-            .into_iter()
-            .filter_map(|pattern| {
-                effective_permissions.remove(&pattern).map(|permission| {
-                    NetworkDomainPermissionEntry {
-                        pattern,
-                        permission,
-                    }
-                })
-            })
-            .collect()
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum NetworkUnixSocketPermission {
-    Allow,
-    Deny,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-pub struct NetworkUnixSocketPermissions {
-    #[serde(flatten)]
-    pub entries: BTreeMap<String, NetworkUnixSocketPermission>,
+/// A caller-provided MITM CA for trusted proxy configuration, not sandbox `config.toml`.
+/// The private key file is readable only by the proxy process.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkMitmCaConfig {
+    pub certificate_file: String,
+    pub private_key_file: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NetworkProxyConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_proxy_url")]
     pub proxy_url: String,
     pub enable_socks5: bool,
+    /// Route outbound TCP from managed Linux sandbox commands through the managed SOCKS5 proxy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transparent_tcp: bool,
     #[serde(default = "default_socks_url")]
     pub socks_url: String,
     pub enable_socks5_udp: bool,
     pub allow_upstream_proxy: bool,
     #[serde(default)]
     pub dangerously_allow_non_loopback_proxy: bool,
-    #[serde(default)]
-    pub dangerously_allow_all_unix_sockets: bool,
+    /// When no socket map is set, omission defers to attachment policy; execution defaults to false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dangerously_allow_all_unix_sockets: Option<bool>,
     #[serde(default)]
     pub mode: NetworkMode,
     #[serde(default)]
     pub domains: Option<NetworkDomainPermissions>,
+    /// Managed host selectors routed through the existing approval flow before ordinary allows.
+    /// Direct proxy configuration cannot change these requirements-only selectors.
+    #[serde(skip)]
+    pub review_domains: Vec<String>,
     #[serde(default)]
     pub unix_sockets: Option<NetworkUnixSocketPermissions>,
-    pub allow_local_binding: bool,
+    /// Omission is resolved for the selected sandbox; ordinary proxy execution defaults to false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_local_binding: Option<bool>,
     #[serde(default)]
     pub mitm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mitm_ca: Option<NetworkMitmCaConfig>,
     #[serde(default)]
     pub credential_broker: bool,
     /// Whether brokerage enabled MITM rather than inheriting an explicit setting.
@@ -162,16 +96,19 @@ impl Default for NetworkProxyConfig {
             enabled: false,
             proxy_url: default_proxy_url(),
             enable_socks5: true,
+            transparent_tcp: false,
             socks_url: default_socks_url(),
             enable_socks5_udp: true,
             allow_upstream_proxy: true,
             dangerously_allow_non_loopback_proxy: false,
-            dangerously_allow_all_unix_sockets: false,
+            dangerously_allow_all_unix_sockets: None,
             mode: NetworkMode::default(),
             domains: None,
+            review_domains: Vec::new(),
             unix_sockets: None,
-            allow_local_binding: false,
+            allow_local_binding: None,
             mitm: false,
+            mitm_ca: None,
             credential_broker: false,
             credential_broker_enabled_mitm: false,
             credential_providers: BTreeMap::new(),
@@ -184,13 +121,17 @@ impl Default for NetworkProxyConfig {
 }
 
 impl NetworkProxyConfig {
+    pub fn allow_local_binding(&self) -> bool {
+        self.allow_local_binding.unwrap_or(false)
+    }
+
     pub fn set_credential_broker_enabled(&mut self, enabled: bool) {
         self.credential_broker = enabled;
         if enabled {
             self.credential_broker_enabled_mitm |= !self.mitm;
             self.mitm = true;
         } else if self.credential_broker_enabled_mitm {
-            self.mitm = !self.mitm_hooks.is_empty();
+            self.mitm = !self.mitm_hooks.is_empty() || self.mitm_ca.is_some();
             self.credential_broker_enabled_mitm = false;
         }
     }
@@ -291,6 +232,30 @@ impl NetworkProxyConfig {
         self.set_domain_entries(denied_domains, NetworkDomainPermission::Deny);
     }
 
+    /// Applies valid saved denials even when a malformed batch invalidates its grants.
+    pub fn apply_saved_domain_rules(&mut self, allowed: Vec<String>, denied: &[String]) {
+        let valid_denials = crate::policy::compile_denylist(denied).is_ok();
+        if valid_denials && crate::policy::compile_allowlist(&allowed).is_ok() {
+            for host in allowed {
+                self.upsert_domain_permission(host, NetworkDomainPermission::Allow, normalize_host);
+            }
+        }
+        for host in denied {
+            if !valid_denials
+                && crate::policy::compile_denylist(std::slice::from_ref(host)).is_err()
+            {
+                continue;
+            }
+            // Managed constraints compare raw selectors case-insensitively. Preserve other aliases;
+            // the native and MCP domain matchers give this denial precedence over all of them.
+            self.upsert_domain_permission(
+                host.clone(),
+                NetworkDomainPermission::Deny,
+                str::to_ascii_lowercase,
+            );
+        }
+    }
+
     pub fn upsert_domain_permission(
         &mut self,
         host: String,
@@ -345,7 +310,7 @@ impl NetworkProxyConfig {
         for entry in entries {
             unix_sockets.entries.insert(entry, permission);
         }
-        self.unix_sockets = (!unix_sockets.entries.is_empty()).then_some(unix_sockets);
+        self.unix_sockets = Some(unix_sockets);
     }
 }
 
@@ -416,19 +381,21 @@ pub(crate) fn clamp_bind_addrs(
     socks_addr: SocketAddr,
     cfg: &NetworkProxyConfig,
 ) -> (SocketAddr, SocketAddr) {
-    let http_addr = clamp_non_loopback(
+    let mut http_addr = clamp_non_loopback(
         http_addr,
         cfg.dangerously_allow_non_loopback_proxy,
         "HTTP proxy",
         "dangerously_allow_non_loopback_proxy",
     );
-    let socks_addr = clamp_non_loopback(
+    let mut socks_addr = clamp_non_loopback(
         socks_addr,
         cfg.dangerously_allow_non_loopback_proxy,
         "SOCKS5 proxy",
         "dangerously_allow_non_loopback_proxy",
     );
-    if cfg.allow_unix_sockets().is_empty() && !cfg.dangerously_allow_all_unix_sockets {
+    if cfg.allow_unix_sockets().is_empty()
+        && !cfg.dangerously_allow_all_unix_sockets.unwrap_or(false)
+    {
         return (http_addr, socks_addr);
     }
 
@@ -440,16 +407,15 @@ pub(crate) fn clamp_bind_addrs(
         warn!(
             "unix socket proxying is enabled; ignoring dangerously_allow_non_loopback_proxy and clamping HTTP proxy to loopback"
         );
+        http_addr = SocketAddr::from(([127, 0, 0, 1], http_addr.port()));
     }
     if cfg.dangerously_allow_non_loopback_proxy && !socks_addr.ip().is_loopback() {
         warn!(
             "unix socket proxying is enabled; ignoring dangerously_allow_non_loopback_proxy and clamping SOCKS5 proxy to loopback"
         );
+        socks_addr = SocketAddr::from(([127, 0, 0, 1], socks_addr.port()));
     }
-    (
-        SocketAddr::from(([127, 0, 0, 1], http_addr.port())),
-        SocketAddr::from(([127, 0, 0, 1], socks_addr.port())),
-    )
+    (http_addr, socks_addr)
 }
 
 pub struct RuntimeConfig {
@@ -484,21 +450,26 @@ impl ValidatedUnixSocketPath {
         if let Some(path) = UnixStyleAbsolutePath::parse(socket_path) {
             return Ok(Self::UnixStyleAbsolute(path));
         }
-
         bail!("expected an absolute path, got {socket_path:?}");
     }
 }
 
-pub(crate) fn validate_unix_socket_allowlist_paths(cfg: &NetworkProxyConfig) -> Result<()> {
+pub(crate) fn validate_unix_socket_allowlist_paths(
+    cfg: &NetworkProxyConfig,
+    executor_os: Platform,
+) -> Result<()> {
     for (index, socket_path) in cfg.allow_unix_sockets().iter().enumerate() {
-        ValidatedUnixSocketPath::parse(socket_path)
-            .with_context(|| format!("invalid network.allow_unix_sockets[{index}]"))?;
+        anyhow::ensure!(
+            crate::socket_path::socket_path_is_absolute(executor_os, socket_path)
+                && !socket_path.contains('\0'),
+            "invalid network.allow_unix_sockets[{index}]: expected a NUL-free absolute path for {executor_os:?}, got {socket_path:?}"
+        );
     }
     Ok(())
 }
 
-pub fn resolve_runtime(cfg: &NetworkProxyConfig) -> Result<RuntimeConfig> {
-    validate_unix_socket_allowlist_paths(cfg)?;
+pub fn resolve_runtime(cfg: &NetworkProxyConfig, executor_os: Platform) -> Result<RuntimeConfig> {
+    validate_unix_socket_allowlist_paths(cfg, executor_os)?;
 
     let http_addr = resolve_addr(&cfg.proxy_url, /*default_port*/ 3128)
         .with_context(|| format!("invalid network.proxy_url: {}", cfg.proxy_url))?;
@@ -514,7 +485,7 @@ pub fn resolve_runtime(cfg: &NetworkProxyConfig) -> Result<RuntimeConfig> {
 
 /// Returns the sorted loopback ports used by the configured managed proxy listeners.
 pub fn managed_proxy_ports(cfg: &NetworkProxyConfig) -> Result<Vec<u16>> {
-    let runtime = resolve_runtime(cfg)?;
+    let runtime = resolve_runtime(cfg, Platform::native())?;
     if runtime.http_addr.port() == 0 {
         bail!("network.proxy_url must use a fixed non-zero port for managed proxy provisioning");
     }
@@ -687,6 +658,7 @@ mod tests {
         assert_eq!(
             NetworkProxyConfig::default(),
             NetworkProxyConfig {
+                transparent_tcp: false,
                 enabled: false,
                 proxy_url: "http://127.0.0.1:3128".to_string(),
                 enable_socks5: true,
@@ -694,12 +666,14 @@ mod tests {
                 enable_socks5_udp: true,
                 allow_upstream_proxy: true,
                 dangerously_allow_non_loopback_proxy: false,
-                dangerously_allow_all_unix_sockets: false,
+                dangerously_allow_all_unix_sockets: None,
                 mode: NetworkMode::Full,
                 domains: None,
+                review_domains: Vec::new(),
                 unix_sockets: None,
-                allow_local_binding: false,
+                allow_local_binding: None,
                 mitm: false,
+                mitm_ca: None,
                 credential_broker: false,
                 credential_broker_enabled_mitm: false,
                 credential_providers: BTreeMap::new(),
@@ -740,6 +714,32 @@ mod tests {
                 original.mitm
             );
         }
+    }
+
+    #[test]
+    fn disabling_credential_broker_preserves_external_ca_added_while_enabled() {
+        let mut config = NetworkProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.set_credential_broker_enabled(/*enabled*/ true);
+        let ca = NetworkMitmCaConfig {
+            certificate_file: "/run/proxy/ca.pem".to_string(),
+            private_key_file: "/run/proxy/key.pem".to_string(),
+        };
+        config.mitm_ca = Some(ca.clone());
+
+        config.set_credential_broker_enabled(/*enabled*/ false);
+
+        assert_eq!(
+            config,
+            NetworkProxyConfig {
+                enabled: true,
+                mitm: true,
+                mitm_ca: Some(ca),
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -856,6 +856,32 @@ mod tests {
     }
 
     #[test]
+    fn network_proxy_config_supports_external_mitm_ca() {
+        let config: NetworkProxyConfig = serde_json::from_str(
+            r#"{
+                "mitm": true,
+                "mitm_ca": {
+                    "certificate_file": "/run/proxy/ca.pem",
+                    "private_key_file": "/run/proxy/key.pem"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config,
+            NetworkProxyConfig {
+                mitm: true,
+                mitm_ca: Some(NetworkMitmCaConfig {
+                    certificate_file: "/run/proxy/ca.pem".to_string(),
+                    private_key_file: "/run/proxy/key.pem".to_string(),
+                }),
+                ..NetworkProxyConfig::default()
+            }
+        );
+    }
+
+    #[test]
     fn set_allowed_domains_preserves_existing_deny_for_same_pattern() {
         let mut settings = NetworkProxyConfig::default();
         settings.set_denied_domains(vec!["example.com".to_string()]);
@@ -888,13 +914,11 @@ mod tests {
                 "enable_socks5_udp": true,
                 "allow_upstream_proxy": true,
                 "dangerously_allow_non_loopback_proxy": false,
-                "dangerously_allow_all_unix_sockets": false,
                 "mode": "full",
                 "domains": {
                     "example.com": "deny",
                 },
                 "unix_sockets": null,
-                "allow_local_binding": false,
                 "mitm": false,
                 "credential_broker": false,
                 "dangerously_allow_plaintext_credential_injection": false,
@@ -1060,17 +1084,19 @@ mod tests {
         let http_addr = "0.0.0.0:3128".parse::<SocketAddr>().unwrap();
         let socks_addr = "0.0.0.0:8081".parse::<SocketAddr>().unwrap();
 
+        let ipv6 = "[::1]:3128".parse::<SocketAddr>().unwrap();
         let (http_addr, socks_addr) = clamp_bind_addrs(http_addr, socks_addr, &cfg);
 
         assert_eq!(http_addr, "127.0.0.1:3128".parse::<SocketAddr>().unwrap());
         assert_eq!(socks_addr, "127.0.0.1:8081".parse::<SocketAddr>().unwrap());
+        assert_eq!(clamp_bind_addrs(ipv6, socks_addr, &cfg), (ipv6, socks_addr));
     }
 
     #[test]
     fn clamp_bind_addrs_forces_loopback_when_all_unix_sockets_enabled() {
         let cfg = NetworkProxyConfig {
             dangerously_allow_non_loopback_proxy: true,
-            dangerously_allow_all_unix_sockets: true,
+            dangerously_allow_all_unix_sockets: Some(true),
             ..Default::default()
         };
         let http_addr = "0.0.0.0:3128".parse::<SocketAddr>().unwrap();
@@ -1083,29 +1109,70 @@ mod tests {
     }
 
     #[test]
-    fn resolve_runtime_rejects_relative_allow_unix_sockets_entries() {
-        let cfg = settings_with_unix_sockets(&["relative.sock"]);
-
-        let err = match resolve_runtime(&cfg) {
-            Ok(runtime) => panic!(
-                "relative allow_unix_sockets should fail, but resolve_runtime succeeded: {:?}",
-                runtime.http_addr
-            ),
-            Err(err) => err,
-        };
-        assert!(
-            err.to_string().contains("network.allow_unix_sockets[0]"),
-            "error should point at the invalid allow_unix_sockets entry: {err:#}"
-        );
+    fn resolve_runtime_validates_allow_unix_sockets_for_executor_os() {
+        for (path, unix_absolute, windows_absolute) in [
+            ("relative.sock", false, false),
+            ("~/example.sock", false, false),
+            ("/tmp/example.sock", true, true),
+            (r"C:\example.sock", false, true),
+            ("C:/example.sock", false, true),
+            (r"\\server\share\example.sock", false, true),
+            (r"\\?\C:\example.sock", false, true),
+            (r"\\.\pipe\example", false, true),
+            (r"C:example.sock", false, false),
+            (r"\example.sock", false, false),
+            (r"\\server", false, false),
+            ("/tmp/\0example.sock", false, false),
+            ("C:\\example\0.sock", false, false),
+        ] {
+            let cfg = settings_with_unix_sockets(&[path]);
+            for (executor_os, accepted) in [
+                (Platform::Linux, unix_absolute),
+                (Platform::Macos, unix_absolute),
+                (Platform::Windows, windows_absolute),
+                (Platform::Unknown, unix_absolute || windows_absolute),
+            ] {
+                assert_eq!(
+                    resolve_runtime(&cfg, executor_os).is_ok(),
+                    accepted,
+                    "{executor_os:?}: {path:?}"
+                );
+            }
+            // Each platform's CI compares the portable implementation to native
+            // Core acceptance, with the deliberate shared NUL rejection.
+            assert_eq!(
+                resolve_runtime(&cfg, Platform::native()).is_ok(),
+                (Path::new(path).is_absolute() || path.starts_with('/')) && !path.contains('\0'),
+                "native parity: {path:?}"
+            );
+        }
     }
 
     #[test]
     fn resolve_runtime_accepts_unix_style_absolute_allow_unix_sockets_entries() {
-        let cfg = settings_with_unix_sockets(&["/private/tmp/example.sock"]);
+        let mut cfg = settings_with_unix_sockets(&[
+            "/private/tmp/example.sock",
+            "/tmp/../example.sock",
+            r"/tmp/name\part.sock",
+        ]);
+        for path in ["relative.sock", "~/example.sock", r"C:\example.sock", "\0"] {
+            cfg.unix_sockets
+                .as_mut()
+                .unwrap()
+                .entries
+                .insert(path.to_string(), NetworkUnixSocketPermission::Deny);
+        }
 
-        assert!(
-            resolve_runtime(&cfg).is_ok(),
-            "unix-style absolute allow_unix_sockets entry should be accepted"
-        );
+        for executor_os in [
+            Platform::Linux,
+            Platform::Macos,
+            Platform::Windows,
+            Platform::Unknown,
+        ] {
+            assert!(
+                resolve_runtime(&cfg, executor_os).is_ok(),
+                "unix-style absolute allow_unix_sockets entry should be accepted"
+            );
+        }
     }
 }

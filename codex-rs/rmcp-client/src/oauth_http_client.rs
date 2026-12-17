@@ -19,20 +19,25 @@ use http::header::CONTENT_TYPE;
 use http::header::LOCATION;
 use http::header::TRANSFER_ENCODING;
 use http::header::USER_AGENT;
+use http::header::WWW_AUTHENTICATE;
 use oauth2::HttpRequest;
 use oauth2::HttpResponse;
+use oauth2::basic::BasicErrorResponse;
+use oauth2::basic::BasicErrorResponseType;
 use rmcp::transport::auth::AuthorizationMetadata;
 use rmcp::transport::auth::OAuthHttpClient;
 use rmcp::transport::auth::OAuthHttpClientError;
 use rmcp::transport::auth::OAuthHttpClientFuture;
 use rmcp::transport::auth::OAuthHttpRedirectPolicy;
 use rmcp::transport::auth::OAuthHttpRequest;
+use rmcp::transport::common::http_header::HEADER_MCP_PROTOCOL_VERSION;
 use url::Origin;
 use url::Url;
 
 use crate::auth_status::OAuthDiscoveryTimeout;
 use crate::http_client_adapter::StreamableHttpRedirectMode;
 use crate::utils::MCP_USER_AGENT;
+use crate::www_authenticate::discovery_challenges;
 
 const MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 const MAX_OAUTH_HTTP_REDIRECTS: usize = 10;
@@ -44,7 +49,7 @@ tokio::task_local! {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum OAuthHttpClientAdapterError {
+pub(super) enum OAuthHttpClientAdapterError {
     #[error("unsupported OAuth HTTP redirect policy")]
     UnsupportedRedirectPolicy,
     #[error("OAuth HTTP request timed out")]
@@ -74,6 +79,91 @@ pub(crate) struct OAuthHttpClientAdapter {
 }
 
 impl OAuthHttpClientAdapter {
+    /// Recover only a candidate-local 503 without turning failed discovery into
+    /// missing metadata (which would enable RMCP's legacy endpoint fallback).
+    async fn execute_with_metadata_fallback(
+        &self,
+        request: HttpRequest,
+        redirect_policy: OAuthHttpRedirectPolicy,
+        timeout: Option<Duration>,
+    ) -> Result<HttpResponse, OAuthHttpClientError> {
+        let issuer_path = request
+            .uri()
+            .path()
+            .strip_prefix("/.well-known/oauth-authorization-server")
+            .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'));
+        let Some(issuer_path) = issuer_path.filter(|_| {
+            request.method() == Method::GET
+                && matches!(redirect_policy, OAuthHttpRedirectPolicy::Stop)
+        }) else {
+            return self
+                .execute_request(request, redirect_policy, timeout)
+                .await;
+        };
+        let mut candidates = vec![format!("/.well-known/openid-configuration{issuer_path}")];
+        if !issuer_path.is_empty() {
+            candidates.push(format!("{issuer_path}/.well-known/openid-configuration"));
+        }
+        let mut candidate_url =
+            Url::parse(&request.uri().to_string()).map_err(oauth_http_client_error)?;
+        candidate_url.set_query(None);
+        candidate_url.set_fragment(None);
+        let operation = async {
+            let original = self
+                .execute_request(request.clone(), redirect_policy, timeout)
+                .await?;
+            if original.status() != StatusCode::SERVICE_UNAVAILABLE {
+                return Ok(original);
+            }
+            // These are the same issuer's OIDC candidates, in RMCP's discovery
+            // order. Reuse the adapter's header, origin and body-size checks.
+            // Do not follow redirects here: RMCP owns discovery redirect policy.
+            for path in candidates {
+                candidate_url.set_path(&path);
+                let mut candidate = request.clone();
+                *candidate.uri_mut() = candidate_url
+                    .as_str()
+                    .parse()
+                    .map_err(oauth_http_client_error)?;
+                let response = self
+                    .execute_request(candidate, OAuthHttpRedirectPolicy::Stop, timeout)
+                    .await?;
+                match response.status() {
+                    StatusCode::OK => {
+                        if serde_json::from_slice::<AuthorizationMetadata>(response.body()).is_ok()
+                        {
+                            // RMCP still validates the exact expected issuer
+                            // before using these endpoints or saved credentials.
+                            return Ok(response);
+                        }
+                    }
+                    StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::SERVICE_UNAVAILABLE => {}
+                    StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::TOO_EARLY
+                    | StatusCode::TOO_MANY_REQUESTS => return Ok(response),
+                    status if status.is_server_error() => return Ok(response),
+                    _ => return Ok(original),
+                }
+            }
+            Ok(original)
+        };
+        // Additional candidates share the original request's time budget.
+        let timeout = match self.timeout {
+            OAuthDiscoveryTimeout::Requested => timeout,
+            OAuthDiscoveryTimeout::Capped(cap) => {
+                Some(timeout.map_or(cap, |timeout| timeout.min(cap)))
+            }
+        };
+        match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, operation)
+                .await
+                .map_err(|_| oauth_http_client_error(OAuthHttpClientAdapterError::TimedOut))?,
+            None => operation.await,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn new(
         http_client: Arc<dyn HttpClient>,
@@ -144,6 +234,9 @@ impl OAuthHttpClientAdapter {
         let mut request_url =
             Url::parse(&parts.uri.to_string()).map_err(oauth_http_client_error)?;
         let is_resource_origin = request_url.origin() == self.resource_origin;
+        let is_discovery = parts.method == Method::GET
+            && parts.headers.contains_key(HEADER_MCP_PROTOCOL_VERSION)
+            && is_resource_origin;
         let mut headers = if is_resource_origin {
             self.default_headers.clone()
         } else {
@@ -230,6 +323,16 @@ impl OAuthHttpClientAdapter {
             let Ok(status) = StatusCode::from_u16(response.status) else {
                 break (response, body);
             };
+            if status == StatusCode::BAD_REQUEST
+                && params.method == Method::POST.as_str()
+                && let Some(unscoped) = refresh_without_unsupported_scope(&params, &body)
+            {
+                params.body = Some(unscoped.into());
+                params
+                    .headers
+                    .retain(|header| !header.name.eq_ignore_ascii_case(CONTENT_LENGTH.as_str()));
+                continue;
+            }
             if !follow_same_origin_redirects
                 || !matches!(
                     status,
@@ -306,10 +409,41 @@ impl OAuthHttpClientAdapter {
         }
         let mut builder = oauth2::http::Response::builder().status(response.status);
         for header in response.headers {
-            builder = builder.header(header.name, header.value);
+            if is_discovery
+                && response.status == StatusCode::UNAUTHORIZED.as_u16()
+                && header.name.eq_ignore_ascii_case(WWW_AUTHENTICATE.as_str())
+            {
+                for value in discovery_challenges(&header.value, &request_url) {
+                    builder = builder.header(WWW_AUTHENTICATE, value);
+                }
+            } else {
+                builder = builder.header(header.name, header.value);
+            }
         }
         builder.body(body).map_err(oauth_http_client_error)
     }
+}
+
+// Salesforce rejects scoped refreshes (rust-sdk#1408). Retry only this explicit
+// refusal, never an ambiguous failure that might have rotated the refresh token.
+fn refresh_without_unsupported_scope(params: &HttpRequestParams, body: &[u8]) -> Option<Vec<u8>> {
+    let error = serde_json::from_slice::<BasicErrorResponse>(body).ok()?;
+    if error.error() != &BasicErrorResponseType::InvalidRequest
+        || !error
+            .error_description()?
+            .eq_ignore_ascii_case("scope parameter not supported")
+    {
+        return None;
+    }
+    // Keep the SDK's form encoding intact. A request without scope cannot retry.
+    let form = std::str::from_utf8(params.body.as_ref()?.as_ref()).ok()?;
+    let mut fields = form.split('&').collect::<Vec<_>>();
+    if !fields.contains(&"grant_type=refresh_token") {
+        return None;
+    }
+    let count = fields.len();
+    fields.retain(|field| !field.starts_with("scope="));
+    (fields.len() < count).then(|| fields.join("&").into_bytes())
 }
 
 fn oauth_redirect_policy(
@@ -318,8 +452,9 @@ fn oauth_redirect_policy(
     has_configured_headers: bool,
     requested_policy: HttpRedirectPolicy,
 ) -> HttpRedirectPolicy {
-    if mode == StreamableHttpRedirectMode::AgentPluginV1
-        && (has_configured_headers || headers.contains_key(AUTHORIZATION))
+    if mode == StreamableHttpRedirectMode::Disabled
+        || (mode == StreamableHttpRedirectMode::AgentPluginV1
+            && (has_configured_headers || headers.contains_key(AUTHORIZATION)))
     {
         HttpRedirectPolicy::Stop
     } else {
@@ -330,8 +465,11 @@ fn oauth_redirect_policy(
 impl OAuthHttpClient for OAuthHttpClientAdapter {
     fn execute(&self, request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
         Box::pin(async move {
-            let operation =
-                self.execute_request(request.request, request.redirect_policy, request.timeout);
+            let operation = self.execute_with_metadata_fallback(
+                request.request,
+                request.redirect_policy,
+                request.timeout,
+            );
             match PROACTIVE_REFRESH_TIMEOUT.try_with(|duration| *duration) {
                 Ok(duration) => tokio::time::timeout(duration, operation)
                     .await

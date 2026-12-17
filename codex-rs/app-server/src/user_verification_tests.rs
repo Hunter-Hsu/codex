@@ -69,6 +69,7 @@ impl native::UserVerificationProvider for Provider {
         Ok(native::UserVerificationProof {
             credential_id: "credential".into(),
             signature: "signature".into(),
+            biometric_type: None,
         })
     }
 }
@@ -87,7 +88,11 @@ async fn local_enrollment_reuses_key_and_status_and_delete_have_no_signing_effec
         .unwrap();
         assert_eq!(
             serde_json::to_value(response.payload).unwrap(),
-            json!({"credentialId": "credential"})
+            json!({
+                "credentialId": "credential",
+                "algorithm": "ecdsaP256Sha256X962",
+                "publicKey": "public-key"
+            })
         );
     }
     let response = run(
@@ -136,7 +141,7 @@ async fn signing_uses_decoded_bytes_without_a_pending_elicitation() {
     .unwrap();
     assert_eq!(
         serde_json::to_value(response.payload).unwrap(),
-        json!({"proof": {"credentialId": "credential", "signature": "signature"}})
+        json!({"proof": {"credentialId": "credential", "signature": "signature"}, "biometricType": null})
     );
     assert_eq!(*provider.signed.lock().unwrap(), vec![vec![1, 2, 3]]);
 }

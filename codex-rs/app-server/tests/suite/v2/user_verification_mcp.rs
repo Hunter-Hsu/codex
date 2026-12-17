@@ -33,7 +33,7 @@ use rmcp::model::CallToolResult;
 use rmcp::model::ContentBlock;
 use rmcp::model::CustomRequest;
 use rmcp::model::ServerCapabilities;
-use rmcp::model::ServerInfo;
+use rmcp::model::ServerConfig;
 use rmcp::model::ServerRequest;
 use rmcp::service::RequestContext;
 use rmcp::service::RoleServer;
@@ -66,14 +66,17 @@ impl McpServerContributor<Config> for HostedVerificationServer {
         Box::pin(async move {
             vec![McpServerContribution::HostedApps {
                 config: Box::new(self.0.clone()),
+                protocol_mode: None,
+                request_hook: None,
+                auth_provider: None,
             }]
         })
     }
 }
 
 impl ServerHandler for VerificationServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }
 
     async fn call_tool(
@@ -83,9 +86,8 @@ impl ServerHandler for VerificationServer {
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         assert_eq!(
             context
-                .peer
-                .peer_info()
-                .and_then(|info| info.capabilities.extensions.clone())
+                .client_capabilities()
+                .and_then(|capabilities| capabilities.extensions)
                 .and_then(|extensions| extensions.get(OPENAI_ELICITATION_EXTENSION_ID).cloned())
                 .map(Value::Object),
             Some(json!({"userVerification": {}})),
@@ -99,6 +101,7 @@ impl ServerHandler for VerificationServer {
                     "title": "Approve purchase",
                     "description": "Pay $200 to Example Store",
                     "challenge": "AAECA_7_",
+                    "_meta": {"example/display": {"label": "Operation"}},
                 })),
             )))
             .await
@@ -155,7 +158,7 @@ async fn user_verification_mcp_round_trip_requires_proof_in_full_access() -> Res
                 OPENAI_ELICITATION_EXTENSION_ID.to_string(),
                 json!({"userVerification": {}}),
             )]),
-            environments: Some(vec![test.executor_environment().selection().clone()]),
+            environments: Some(vec![test.executor_environment().request()]),
             ..StartThreadOptions::new(test.config.clone())
         })
         .await?
@@ -165,6 +168,7 @@ async fn user_verification_mcp_round_trip_requires_proof_in_full_access() -> Res
         caller
             .call_mcp_tool(
                 CODEX_APPS_MCP_SERVER_NAME,
+                /*environment_id*/ None,
                 "verify_action",
                 /*arguments*/ None,
                 /*meta*/ None,
@@ -182,6 +186,7 @@ async fn user_verification_mcp_round_trip_requires_proof_in_full_access() -> Res
     assert_eq!(
         request.request,
         ElicitationRequest::UserVerification {
+            meta: Some(json!({"example/display": {"label": "Operation"}})),
             title: "Approve purchase".into(),
             description: "Pay $200 to Example Store".into(),
             challenge: "AAECA_7_".into(),

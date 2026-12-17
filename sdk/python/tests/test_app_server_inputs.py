@@ -16,6 +16,8 @@ from openai_codex import (
     SkillInput,
     TextInput,
 )
+from openai_codex.generated.v2_all import FunctionCallOutputThreadItem
+from openai_codex.types import ThreadItem
 
 
 def _external_items(request) -> list[dict]:
@@ -49,7 +51,16 @@ def test_external_message_preserves_tool_authority_through_resume(tmp_path) -> N
         with Codex(config=harness.app_server_config()) as codex:
             resumed = codex.thread_resume(thread.id, include_turns=False)
             history = resumed.read(include_turns=True)
-            assert external_item in history.thread.turns[0].items
+            persisted = next(
+                item
+                for item in history.thread.turns[0].items
+                if item.root.id == external_item.root.id
+            )
+            assert isinstance(persisted, ThreadItem)
+            assert isinstance(persisted.root, FunctionCallOutputThreadItem)
+            assert persisted.root.started_at_ms is not None
+            assert persisted.root.completed_at_ms is not None
+            assert persisted == external_item
             resumed.run("Summarize the external update.")
         requests = harness.responses.requests()
 
@@ -82,7 +93,10 @@ def test_external_message_joins_active_turn_with_tool_authority(tmp_path) -> Non
                 harness.responses.wait_for_requests(1)
                 joined = thread.turn(ExternalMessage(tool_name="notifications", content=content))
                 result = consumers.submit(joined.run).result(timeout=15)
-                assert original_result.result(timeout=15) == result
+                first = original_result.result(timeout=15)
+                assert first.final_response == result.final_response
+                assert first.items[0].root.type == "userMessage"
+                assert all(item.root.type != "userMessage" for item in result.items)
                 assert codex._client._router._turn_states == {}
         requests = harness.responses.requests()
 
@@ -151,7 +165,7 @@ def test_async_external_message_allows_both_handles_to_consume(tmp_path) -> None
                 first, second = await asyncio.wait_for(
                     asyncio.gather(original_result, joined.run()), timeout=15
                 )
-                assert first == second
+                assert (first.final_response, first.usage) == (second.final_response, second.usage)
                 assert first.final_response == "Update processed"
                 assert first.usage is not None
                 assert codex._client._sync._router._turn_states == {}

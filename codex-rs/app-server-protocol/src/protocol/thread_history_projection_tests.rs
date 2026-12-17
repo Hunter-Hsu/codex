@@ -1,6 +1,8 @@
+use codex_history::RolloutEventMetadata;
 use codex_protocol::ThreadId;
 use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::AgentMessageItem;
+use codex_protocol::items::MessageFileEnvironment;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
 use codex_protocol::protocol::ErrorEvent;
@@ -15,27 +17,36 @@ use codex_protocol::user_input::UserInput;
 use codex_rollout::CompactedItem;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutLine;
+use codex_utils_path_uri::LegacyAppPathString;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::protocol::v2::ThreadItem;
+use crate::protocol::v2::ThreadItemPayload;
 use crate::protocol::v2::TurnError;
 
 #[test]
 fn projects_turn_lifecycle_without_prior_builder_state() {
-    let started = project(RolloutItem::EventMsg(EventMsg::TurnStarted(
-        TurnStartedEvent {
-            turn_id: "turn-1".to_string(),
-            trace_id: None,
-            started_at: Some(10),
-            model_context_window: None,
-            collaboration_mode_kind: Default::default(),
-        },
-    )));
+    let client_turn_id = "caller:history-turn/01";
+    let project_started = |client_turn_id| {
+        project(RolloutItem::EventMsg(EventMsg::TurnStarted(
+            TurnStartedEvent {
+                turn_attribution: None,
+                turn_id: "turn-1".to_string(),
+                client_turn_id,
+                root_turn_id: Some("root-turn".into()),
+                trace_id: None,
+                started_at: Some(10),
+                model_context_window: None,
+                collaboration_mode_kind: Default::default(),
+            },
+        )))
+    };
     let completed = project(RolloutItem::EventMsg(EventMsg::TurnComplete(
         TurnCompleteEvent {
+            root_turn_id: Some("root-turn".into()),
             turn_id: "turn-1".to_string(),
+            client_turn_id: Some(client_turn_id.into()),
             last_agent_message: None,
             error: None,
             started_at: Some(10),
@@ -45,15 +56,29 @@ fn projects_turn_lifecycle_without_prior_builder_state() {
         },
     )));
 
-    assert_eq!(started.changed_turns.len(), 1);
-    assert_eq!(started.changed_turns[0].turn_id, "turn-1");
-    assert_eq!(started.changed_turns[0].status, TurnStatus::InProgress);
-    assert_eq!(started.changed_turns[0].started_at, Some(10));
+    let mut started = ThreadHistoryChangeSet {
+        changed_turns: vec![ThreadHistoryTurnMetadata {
+            turn_id: "turn-1".into(),
+            root_turn_id: Some("root-turn".into()),
+            client_turn_id: None,
+            status: TurnStatus::InProgress,
+            error: None,
+            started_at: Some(10),
+            completed_at: None,
+            duration_ms: None,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(project_started(None), started);
+    started.changed_turns[0].client_turn_id = Some(client_turn_id.into());
+    assert_eq!(project_started(Some(client_turn_id.into())), started);
     assert_eq!(
         completed,
         ThreadHistoryChangeSet {
-            changed_turns: vec![ThreadHistoryTurnChange {
+            changed_turns: vec![ThreadHistoryTurnMetadata {
                 turn_id: "turn-1".to_string(),
+                root_turn_id: Some("root-turn".into()),
+                client_turn_id: Some(client_turn_id.into()),
                 status: TurnStatus::Completed,
                 error: None,
                 started_at: Some(10),
@@ -73,23 +98,30 @@ fn projects_failed_turn_completion_as_snapshot() {
         codex_error_info: None,
     };
 
-    let changes = project(RolloutItem::EventMsg(EventMsg::TurnComplete(
-        TurnCompleteEvent {
+    let changes = project(RolloutItem::EventMsg {
+        event: EventMsg::TurnComplete(TurnCompleteEvent {
+            root_turn_id: None,
             turn_id: "turn-1".to_string(),
+            client_turn_id: None,
             last_agent_message: None,
             error: Some(error),
             started_at: Some(10),
             completed_at: Some(20),
             duration_ms: Some(10_000),
             time_to_first_token_ms: None,
-        },
-    )));
+        }),
+        metadata: Some(RolloutEventMetadata {
+            rejected_audio_file_ids: vec!["file_rejected".into()],
+        }),
+    });
 
     assert_eq!(
         changes,
         ThreadHistoryChangeSet {
-            changed_turns: vec![ThreadHistoryTurnChange {
+            changed_turns: vec![ThreadHistoryTurnMetadata {
                 turn_id: "turn-1".to_string(),
+                root_turn_id: None,
+                client_turn_id: None,
                 status: TurnStatus::Failed,
                 error: Some(TurnError {
                     misalignment: None,
@@ -118,6 +150,7 @@ fn projects_completed_canonical_turn_items() {
         }],
     });
     let agent_item = TurnItem::AgentMessage(AgentMessageItem {
+        moderation: None,
         id: "agent-1".to_string(),
         content: vec![AgentMessageContent::Text {
             text: "done".to_string(),
@@ -126,27 +159,41 @@ fn projects_completed_canonical_turn_items() {
         memory_citation: None,
         delivery: None,
         questions: None,
+        file_environment: Some(MessageFileEnvironment {
+            environment_id: String::from("remote"),
+            cwd: Some(LegacyAppPathString::from_string("/workspace/repo/src")),
+            workspace_roots: vec![LegacyAppPathString::from_string("/workspace")],
+        }),
     });
 
     let user_changes = project(item_completed(thread_id, "turn-1", user_item.clone()));
-    let agent_changes = project(item_completed(thread_id, "turn-1", agent_item.clone()));
+    let saved = serde_json::to_vec(&agent_item).unwrap();
+    let agent_changes = project(item_completed(
+        thread_id,
+        "turn-1",
+        serde_json::from_slice(&saved).unwrap(),
+    ));
 
     assert_eq!(
         user_changes.changed_items,
         vec![ThreadHistoryItemChange {
             turn_id: "turn-1".to_string(),
-            item: ThreadItem::from(user_item),
-            started_at_ms: Some(100),
-            completed_at_ms: Some(123),
+            item: ThreadItem {
+                payload: ThreadItemPayload::from(user_item),
+                started_at_ms: Some(100),
+                completed_at_ms: Some(123)
+            }
         }]
     );
     assert_eq!(
         agent_changes.changed_items,
         vec![ThreadHistoryItemChange {
             turn_id: "turn-1".to_string(),
-            item: ThreadItem::from(agent_item),
-            started_at_ms: Some(100),
-            completed_at_ms: Some(123),
+            item: ThreadItem {
+                payload: ThreadItemPayload::from(agent_item),
+                started_at_ms: Some(100),
+                completed_at_ms: Some(123)
+            }
         }]
     );
 }
@@ -164,6 +211,7 @@ fn projects_optional_completed_item_lifecycle_timestamps() {
     {
         let changes = project(RolloutItem::EventMsg(EventMsg::ItemCompleted(
             ItemCompletedEvent {
+                content_token_count: None,
                 thread_id: ThreadId::default(),
                 turn_id: "turn-1".to_string(),
                 item: item.clone(),
@@ -177,9 +225,11 @@ fn projects_optional_completed_item_lifecycle_timestamps() {
             ThreadHistoryChangeSet {
                 changed_items: vec![ThreadHistoryItemChange {
                     turn_id: "turn-1".to_string(),
-                    item: ThreadItem::from(item.clone()),
-                    started_at_ms,
-                    completed_at_ms: expected_completed_at_ms,
+                    item: ThreadItem {
+                        payload: ThreadItemPayload::from(item.clone()),
+                        started_at_ms,
+                        completed_at_ms: expected_completed_at_ms
+                    }
                 }],
                 ..Default::default()
             }
@@ -191,14 +241,17 @@ fn projects_optional_completed_item_lifecycle_timestamps() {
 fn ignores_legacy_abort_without_turn_id_and_context_only_records() {
     let aborted = project(RolloutItem::EventMsg(EventMsg::TurnAborted(
         TurnAbortedEvent {
+            root_turn_id: None,
             turn_id: None,
+            client_turn_id: None,
             reason: TurnAbortReason::Interrupted,
+            error: None,
             started_at: None,
             completed_at: None,
             duration_ms: None,
         },
     )));
-    let compacted = project(RolloutItem::Compacted(CompactedItem {
+    let compacted = project(RolloutItem::Compacted(Box::new(CompactedItem {
         message: String::new(),
         replacement_history: None,
         retained_context: None,
@@ -210,7 +263,8 @@ fn ignores_legacy_abort_without_turn_id_and_context_only_records() {
         window_id: None,
         compaction_response_id: None,
         latest_token_usage_record: None,
-    }));
+        resume_metadata: None,
+    })));
     let security_risk = project(RolloutItem::SecurityRiskScore(SecurityRiskScore {
         scores: BTreeMap::from([("action_risk".to_string(), 0.92)]),
         call_id: None,
@@ -225,10 +279,14 @@ fn ignores_legacy_abort_without_turn_id_and_context_only_records() {
 
 #[test]
 fn projects_identified_turn_aborts() {
+    let client_turn_id = "caller:interrupted-turn/01";
     let changes = project(RolloutItem::EventMsg(EventMsg::TurnAborted(
         TurnAbortedEvent {
+            root_turn_id: Some("root-turn".into()),
             turn_id: Some("turn-1".to_string()),
+            client_turn_id: Some(client_turn_id.into()),
             reason: TurnAbortReason::Interrupted,
+            error: None,
             started_at: Some(10),
             completed_at: Some(20),
             duration_ms: Some(10_000),
@@ -238,8 +296,10 @@ fn projects_identified_turn_aborts() {
     assert_eq!(
         changes,
         ThreadHistoryChangeSet {
-            changed_turns: vec![ThreadHistoryTurnChange {
+            changed_turns: vec![ThreadHistoryTurnMetadata {
                 turn_id: "turn-1".to_string(),
+                root_turn_id: Some("root-turn".into()),
+                client_turn_id: Some(client_turn_id.into()),
                 status: TurnStatus::Interrupted,
                 error: None,
                 started_at: Some(10),
@@ -261,6 +321,7 @@ fn project(item: RolloutItem) -> ThreadHistoryChangeSet {
 
 fn item_completed(thread_id: ThreadId, turn_id: &str, item: TurnItem) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+        content_token_count: None,
         thread_id,
         turn_id: turn_id.to_string(),
         item,

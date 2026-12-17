@@ -2,7 +2,7 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[test]
-fn startup_output_waits_for_service_but_later_overflow_still_fails() {
+fn startup_output_waits_for_service_and_later_overflow_discards_reference() {
     let buffers = Buffers::new(/*input_rate*/ 48_000, /*output_rate*/ 384_000);
     let mut state = OutputState::default();
     let mut output = [1.0_f32; BLOCK * 2];
@@ -65,23 +65,29 @@ fn startup_output_waits_for_service_but_later_overflow_still_fails() {
         &buffers,
         &mut state,
     );
-    assert!(buffers.failed.load(Ordering::Acquire));
-    assert!(buffers.take_state().is_err());
+    assert!(!buffers.failed.load(Ordering::Acquire));
+    assert!(buffers.render_dropped.load(Ordering::Acquire));
+    assert!(buffers.take_state().is_ok());
 }
 
 #[test]
 fn callback_configuration_fits_supported_range_and_actual_queue() {
-    for (rate, min, max, frames) in [
-        (96_000, 0, u32::MAX, 960),
-        (96_000, 1, 16, 16),
-        (384_000, 1, 64, 64),
-        (8_000, 7_680, 8_192, 7_680),
-        (384_000, 1, 16, 16),
-        (96_000, 1, 15, 15),
-        (48_000, 1, 128, 128),
-        (48_000, 2_048, 16_384, 2_048),
-        (384_000, 6_016, 16_384, 6_016),
+    for (rate, min, max, other_frames, linux_frames) in [
+        (96_000, 0, u32::MAX, 960, 4_800),
+        (96_000, 1, 16, 16, 16),
+        (384_000, 1, 64, 64, 64),
+        (8_000, 7_680, 8_192, 7_680, 7_680),
+        (384_000, 1, 16, 16, 16),
+        (96_000, 1, 15, 15, 15),
+        (48_000, 1, 128, 128, 128),
+        (48_000, 2_048, 16_384, 2_048, 3_840),
+        (384_000, 6_016, 16_384, 6_016, 8_192),
     ] {
+        let frames = if cfg!(target_os = "linux") {
+            linux_frames
+        } else {
+            other_frames
+        };
         let supported = cpal::SupportedStreamConfig::new(
             /*channels*/ 2,
             rate,
@@ -113,6 +119,94 @@ fn callback_configuration_fits_supported_range_and_actual_queue() {
             }
         }
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn pipewire_graph_cycles_support_capture_and_playback() {
+    let supported = cpal::SupportedStreamConfig::new(
+        /*channels*/ 2,
+        /*sample_rate*/ 48_000,
+        cpal::SupportedBufferSize::Range {
+            min: 1,
+            max: 16_384,
+        },
+        cpal::SampleFormat::F32,
+    );
+    let cpal::BufferSize::Fixed(period) = bounded_stream_config(&supported).unwrap().buffer_size
+    else {
+        panic!("callback size must be bounded");
+    };
+    let mut processor =
+        processing::Processor::new(/*input_rate*/ 48_000, /*output_rate*/ 48_000).unwrap();
+    let mut packer = FramePacker::default();
+    let buffers = Arc::new(Buffers::new(
+        /*input_rate*/ 48_000, /*output_rate*/ 48_000,
+    ));
+    let start = Instant::now();
+    let mut available = 0;
+    let mut packets = Vec::new();
+    // Include previously working 4800- and 3600-frame cycles, a switch to 4096
+    // with samples still unread, and 2048 frames resampled from 44.1 kHz.
+    let mut elapsed_frames = 0;
+    let resampled = (2_048_u32 * 48_000).div_ceil(44_100);
+    let cycles = [
+        (4_800, 4),
+        (2_048, 15),
+        (512, 5),
+        (4_096, 15),
+        (3_600, 16),
+        (resampled, 12),
+    ];
+    for quantum in cycles
+        .into_iter()
+        .flat_map(|(q, n)| std::iter::repeat_n(q, n))
+    {
+        available += quantum;
+        assert!(available <= 2 * period, "overrun at {quantum} frames");
+        elapsed_frames += quantum;
+        let now = start + Duration::from_secs_f64(f64::from(elapsed_frames) / 48_000.0);
+        while available >= period {
+            let captured = now - Duration::from_secs_f64(f64::from(available) / 48_000.0);
+            packer.discard_capture_gap(captured, /*rate*/ 48_000.0);
+            for offset in (0..period as usize).step_by(BLOCK) {
+                let frame = Frame {
+                    samples: [0.25; BLOCK],
+                    len: BLOCK.min(period as usize - offset),
+                    at: captured + Duration::from_secs_f64(offset as f64 / 48_000.0),
+                    generation: 2,
+                };
+                assert!(packer.push(frame, /*rate*/ 48_000.0, &buffers.capture));
+            }
+            available -= period;
+            while let Some(frame) = buffers.capture.pop() {
+                packets.extend(processor.capture(&frame, || now).unwrap());
+            }
+        }
+    }
+    assert!(packets.len() >= 90, "capture starved Opus");
+
+    // Every fifteenth 4096-frame cycle needs two full periods from 20 ms packets.
+    Buffers::set_disabled(&buffers.speaker, /*disabled*/ false).unwrap();
+    buffers.serviced.store(true, Ordering::Release);
+    let port = PlaybackPort::new(buffers.clone(), /*rate*/ 48_000);
+    let writer = port.writer();
+    let burst = 2 * period as usize;
+    let packet = 0.25_f32.to_le_bytes().repeat(960);
+    let mut bytes = 0;
+    while bytes < burst * 4 {
+        bytes += writer.write(&packet[bytes % packet.len()..]).unwrap();
+    }
+    let mut output = vec![0.0_f32; burst];
+    render_output(
+        &mut output,
+        /*channels*/ 1,
+        /*rate*/ 48_000.0,
+        Instant::now(),
+        &buffers,
+        &mut OutputState::default(),
+    );
+    assert_eq!(output, vec![0.25; burst]);
 }
 
 #[test]
@@ -332,7 +426,8 @@ fn suppressed_output_does_not_fail_when_reference_queue_is_full() {
         &buffers,
         &mut state,
     );
-    assert!(buffers.failed.load(Ordering::Acquire));
+    assert!(!buffers.failed.load(Ordering::Acquire));
+    assert!(buffers.render_dropped.load(Ordering::Acquire));
 }
 
 #[test]
@@ -344,4 +439,37 @@ fn stream_xruns_recover_without_clearing_device_failure() {
     assert!(buffers.failed.load(Ordering::Acquire));
     handle_stream_error(&buffers, cpal::ErrorKind::Xrun.into());
     assert!(buffers.failed.load(Ordering::Acquire));
+}
+
+#[test]
+fn named_startup_skips_same_name_devices_omitted_from_discovery() {
+    let name = "USB interface";
+    let supported = |channels| {
+        cpal::SupportedStreamConfig::new(
+            channels,
+            /*sample_rate*/ 48_000,
+            cpal::SupportedBufferSize::Range { min: 1, max: 4_096 },
+            cpal::SampleFormat::F32,
+        )
+    };
+    // A missing default configuration and a configuration outside our bounds
+    // must not shadow the later selectable endpoint with the same name.
+    let descriptions = [None, Some(supported(64)), Some(supported(2))];
+    let candidates = || {
+        eligible_devices(0..descriptions.len(), |index| {
+            descriptions[*index].map(|config| (name.into(), config))
+        })
+    };
+    assert_eq!(
+        candidates().collect::<Vec<_>>(),
+        vec![(2, name.to_string(), 2)]
+    );
+    assert_eq!(
+        candidates().find(|(_, candidate, _)| candidate == name),
+        Some((2, name.to_string(), 2))
+    );
+    assert_eq!(
+        candidates().find(|(_, candidate, _)| candidate == "Unavailable"),
+        None
+    );
 }

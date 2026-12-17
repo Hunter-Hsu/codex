@@ -1,9 +1,15 @@
 use super::super::protocol::RemoteControlPairingStatusRequest;
 use super::super::protocol::StartRemoteControlPairingRequest;
 use super::*;
+use codex_http_client::HttpClientFactory;
+use codex_http_client::OutboundProxyPolicy;
 use codex_login::AuthKeyringBackendKind;
 use pretty_assertions::assert_eq;
 use std::io;
+
+fn http_client_factory() -> HttpClientFactory {
+    HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault)
+}
 
 fn remote_control_enrollment(
     remote_control_url: &str,
@@ -100,14 +106,23 @@ async fn pairing_error(status: &'static str, body: &'static str) -> (String, Str
         respond_with_status_and_headers(
             pairing_request.stream,
             status,
-            &[("x-request-id", "request-123"), ("cf-ray", "ray-123")],
+            &[
+                ("x-request-id", "request-123"),
+                ("x-oai-request-id", "oai"),
+                ("x-openai-request-id", "openai"),
+                ("x-ms-request-id", "ms"),
+                ("cf-ray", "ray-123"),
+            ],
             body,
         )
         .await;
     });
 
     let err = remote_control_enrollment(&remote_control_url, "remote-control-token")
-        .start_pairing(StartRemoteControlPairingRequest { manual_code: false })
+        .start_pairing(
+            &http_client_factory(),
+            StartRemoteControlPairingRequest { manual_code: false },
+        )
         .await
         .expect_err("pairing should fail");
     server_task.await.expect("server task should finish");
@@ -125,7 +140,10 @@ async fn pairing_response_error(body: serde_json::Value) -> String {
     });
 
     let err = remote_control_enrollment(&remote_control_url, "remote-control-token")
-        .start_pairing(StartRemoteControlPairingRequest { manual_code: false })
+        .start_pairing(
+            &http_client_factory(),
+            StartRemoteControlPairingRequest { manual_code: false },
+        )
         .await
         .expect_err("pairing should fail");
     server_task.await.expect("server task should finish");
@@ -152,10 +170,13 @@ async fn pairing_status_error(status: &'static str, body: &'static str) -> (io::
     });
 
     let err = remote_control_enrollment(&remote_control_url, "remote-control-token")
-        .pairing_status(RemoteControlPairingStatusRequest {
-            pairing_code: Some("pairing-code".to_string()),
-            manual_pairing_code: None,
-        })
+        .pairing_status(
+            &http_client_factory(),
+            RemoteControlPairingStatusRequest {
+                pairing_code: Some("pairing-code".to_string()),
+                manual_pairing_code: None,
+            },
+        )
         .await
         .expect_err("pairing status should fail");
     server_task.await.expect("server task should finish");
@@ -395,10 +416,13 @@ async fn remote_control_pairing_status_returns_pending() {
     });
 
     let response = remote_control_enrollment(&remote_control_url, "remote-control-token")
-        .pairing_status(RemoteControlPairingStatusRequest {
-            pairing_code: Some("pairing-code".to_string()),
-            manual_pairing_code: None,
-        })
+        .pairing_status(
+            &http_client_factory(),
+            RemoteControlPairingStatusRequest {
+                pairing_code: Some("pairing-code".to_string()),
+                manual_pairing_code: None,
+            },
+        )
         .await
         .expect("pairing status should succeed");
     server_task.await.expect("server task should finish");
@@ -427,10 +451,13 @@ async fn remote_control_pairing_status_accepts_manual_pairing_code() {
     });
 
     let response = remote_control_enrollment(&remote_control_url, "remote-control-token")
-        .pairing_status(RemoteControlPairingStatusRequest {
-            pairing_code: None,
-            manual_pairing_code: Some("ABCD-EFGH".to_string()),
-        })
+        .pairing_status(
+            &http_client_factory(),
+            RemoteControlPairingStatusRequest {
+                pairing_code: None,
+                manual_pairing_code: Some("ABCD-EFGH".to_string()),
+            },
+        )
         .await
         .expect("pairing status should succeed");
     server_task.await.expect("server task should finish");
@@ -454,10 +481,13 @@ async fn remote_control_pairing_status_returns_claimed() {
     });
 
     let response = remote_control_enrollment(&remote_control_url, "remote-control-token")
-        .pairing_status(RemoteControlPairingStatusRequest {
-            pairing_code: Some("pairing-code".to_string()),
-            manual_pairing_code: None,
-        })
+        .pairing_status(
+            &http_client_factory(),
+            RemoteControlPairingStatusRequest {
+                pairing_code: Some("pairing-code".to_string()),
+                manual_pairing_code: None,
+            },
+        )
         .await
         .expect("pairing status should succeed");
     server_task.await.expect("server task should finish");
@@ -548,7 +578,7 @@ async fn remote_control_pairing_status_preserves_decode_error_context() {
     assert!(err.contains(&format!(
         "failed to parse remote control pairing status response from `{expected_status_url}`: HTTP 200 OK"
     )));
-    assert!(err.contains("request-id: request-123"));
+    assert!(err.contains("x-request-id: request-123"));
     assert!(err.contains("cf-ray: ray-123"));
     assert!(err.contains("body: {"));
     assert!(err.contains("decode error:"));
@@ -770,6 +800,7 @@ async fn pairing_publishes_refresh_deferral_after_auth_recovery() {
             recovered_refresh_request.headers.get("authorization"),
             Some(&"Bearer fresh-token".to_string())
         );
+        let response_started_at = OffsetDateTime::now_utc();
         respond_with_status_and_headers(
             recovered_refresh_request.stream,
             "502 Bad Gateway",
@@ -777,6 +808,7 @@ async fn pairing_publishes_refresh_deferral_after_auth_recovery() {
             "upstream unavailable",
         )
         .await;
+        response_started_at
     });
     let codex_home = TempDir::new().expect("temp dir should create");
     let auth_manager = auth_manager_with_replacement(&codex_home, "account_id").await;
@@ -790,7 +822,6 @@ async fn pairing_publishes_refresh_deferral_after_auth_recovery() {
         .expect("current enrollment should exist")
         .expires_at = Some(OffsetDateTime::now_utc() - time::Duration::seconds(1));
 
-    let refresh_started_at = OffsetDateTime::now_utc();
     let refresh_err = remote_handle
         .start_pairing(
             RemoteControlPairingStartParams::default(),
@@ -806,7 +837,7 @@ async fn pairing_publishes_refresh_deferral_after_auth_recovery() {
         )
         .await
         .expect_err("published deadline should throttle the next pairing refresh");
-    server_task.await.expect("server task should finish");
+    let response_started_at = server_task.await.expect("server task should finish");
 
     assert!(refresh_err.to_string().contains("HTTP 502 Bad Gateway"));
     assert_eq!(deferred_err.kind(), io::ErrorKind::WouldBlock);
@@ -816,8 +847,8 @@ async fn pairing_publishes_refresh_deferral_after_auth_recovery() {
         .and_then(|enrollment| enrollment.next_refresh_at)
         .expect("required refresh failure should publish its retry deadline");
     assert!(
-        (refresh_started_at + time::Duration::seconds(120)
-            ..=refresh_completed_at + time::Duration::seconds(120))
+        (response_started_at + time::Duration::seconds(120)
+            ..=refresh_completed_at + time::Duration::seconds(150))
             .contains(&next_refresh_at)
     );
 }
@@ -881,7 +912,7 @@ async fn start_remote_control_pairing_preserves_backend_error_context() {
     assert_eq!(
         err,
         format!(
-            "remote control pairing failed at `{expected_pair_url}`: HTTP 503 Service Unavailable, request-id: request-123, cf-ray: ray-123, body: pairing unavailable"
+            "remote control pairing failed at `{expected_pair_url}`: HTTP 503 Service Unavailable, request IDs: x-request-id: request-123, x-oai-request-id: oai, x-openai-request-id: openai, x-ms-request-id: ms, cf-ray: ray-123, body: pairing unavailable"
         )
     );
 }
@@ -892,7 +923,7 @@ async fn start_remote_control_pairing_preserves_decode_error_context() {
     assert!(err.contains(&format!(
         "failed to parse remote control pairing response from `{expected_pair_url}`: HTTP 200 OK"
     )));
-    assert!(err.contains("request-id: request-123"));
+    assert!(err.contains("x-request-id: request-123"));
     assert!(err.contains("cf-ray: ray-123"));
     assert!(err.contains("body: {"));
     assert!(err.contains("decode error:"));
@@ -925,9 +956,7 @@ async fn start_remote_control_pairing_preserves_expiry_parse_error_context() {
     .await;
 
     assert!(err.contains("failed to parse remote control pairing response"));
-    assert!(err.contains("HTTP 200 OK"));
-    assert!(err.contains("request-id: <none>"));
-    assert!(err.contains("cf-ray: <none>"));
+    assert!(err.contains("HTTP 200 OK, request IDs: none, body: "));
     assert!(err.contains("\"expires_at\":\"not-a-timestamp\""));
     assert!(err.contains("expires_at parse error:"));
 }

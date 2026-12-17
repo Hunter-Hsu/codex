@@ -255,34 +255,83 @@ fn multi_agent_v2_cli_overrides_preserve_boolean_and_nested_configuration() {
     }
 }
 
-#[test]
-fn sleep_tool_overrides_preserve_disabled_state_and_mode() {
+#[test_case::test_case("code_mode", "enabled", "experimental_show_cell_overhead"; "code mode")]
+#[test_case::test_case("guardianv2", "enabled", "async_elastic_budgeting"; "guardian v2")]
+#[test_case::test_case("send_message_to_user_async", "root_agent", "subagents"; "async user messages")]
+fn boolean_overrides_preserve_nested_option(feature: &str, toggle_field: &str, option: &str) {
     for feature_path in ["features", "profiles.work.features"] {
-        let disabled = (
-            format!("{feature_path}.sleep_tool"),
-            TomlValue::Boolean(false),
-        );
-        let mode = (
-            format!("{feature_path}.sleep_tool.mode"),
-            TomlValue::String("always_on".to_string()),
-        );
-        let expected = parse_toml(&format!(
-            "[{feature_path}.sleep_tool]\nenabled = false\nmode = \"always_on\"\n",
-        ));
-        for overrides in [vec![disabled.clone(), mode.clone()], vec![mode, disabled]] {
-            assert_eq!(crate::build_cli_overrides_layer(&overrides), expected);
-        }
+        for enabled in [true, false] {
+            let toggle = (
+                format!("{feature_path}.{feature}"),
+                TomlValue::Boolean(enabled),
+            );
+            let nested = (
+                format!("{feature_path}.{feature}.{option}"),
+                TomlValue::Boolean(true),
+            );
+            let expected = parse_toml(&format!(
+                "[{feature_path}.{feature}]\n{toggle_field} = {enabled}\n{option} = true\n",
+            ));
 
-        let boolean_layer = parse_toml(&format!("[{feature_path}]\nsleep_tool = false\n"));
-        let table_layer = parse_toml(&format!(
-            "[{feature_path}.sleep_tool]\nmode = \"always_on\"\n",
-        ));
-        for (mut base, overlay) in [
-            (boolean_layer.clone(), table_layer.clone()),
-            (table_layer, boolean_layer),
-        ] {
-            merge_toml_values(&mut base, &overlay);
-            assert_eq!(base, expected);
+            for overrides in [vec![toggle.clone(), nested.clone()], vec![nested, toggle]] {
+                assert_eq!(crate::build_cli_overrides_layer(&overrides), expected);
+            }
+
+            let boolean_layer = parse_toml(&format!("[{feature_path}]\n{feature} = {enabled}\n"));
+            let table_layer =
+                parse_toml(&format!("[{feature_path}.{feature}]\n{option} = true\n",));
+            for (mut base, overlay) in [
+                (boolean_layer.clone(), table_layer.clone()),
+                (table_layer, boolean_layer),
+            ] {
+                merge_toml_values(&mut base, &overlay);
+                assert_eq!(base, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn structured_feature_overrides_preserve_disabled_state_and_settings() {
+    for (feature, key, value) in [
+        ("sleep_tool", "mode", "always_on"),
+        ("runtime_agent_instances", "mode", "assertion_only"),
+        (
+            "guardianv3",
+            "reviewer.retrieval_instructions",
+            "Check revocations.",
+        ),
+    ] {
+        for feature_path in ["features", "profiles.work.features"] {
+            let disabled = (
+                format!("{feature_path}.{feature}"),
+                TomlValue::Boolean(false),
+            );
+            let setting = (
+                format!("{feature_path}.{feature}.{key}"),
+                TomlValue::String(value.to_string()),
+            );
+            let expected = parse_toml(&format!(
+                "[{feature_path}.{feature}]\nenabled = false\n{key} = \"{value}\"\n",
+            ));
+            for overrides in [
+                vec![disabled.clone(), setting.clone()],
+                vec![setting, disabled],
+            ] {
+                assert_eq!(crate::build_cli_overrides_layer(&overrides), expected);
+            }
+
+            let boolean_layer = parse_toml(&format!("[{feature_path}]\n{feature} = false\n"));
+            let table_layer = parse_toml(&format!(
+                "[{feature_path}.{feature}]\n{key} = \"{value}\"\n",
+            ));
+            for (mut base, overlay) in [
+                (boolean_layer.clone(), table_layer.clone()),
+                (table_layer, boolean_layer),
+            ] {
+                merge_toml_values(&mut base, &overlay);
+                assert_eq!(base, expected);
+            }
         }
     }
 }
@@ -310,6 +359,90 @@ fn network_proxy_feature_overrides_preserve_credential_broker_configuration() {
         &parse_toml("[features.network_proxy]\ncredential_broker = true\n"),
     );
     assert_eq!(base, expected);
+}
+
+#[test]
+fn higher_priority_credential_provider_replaces_overlapping_sources() {
+    for (feature_path, base_source, overlay_source, keep_default) in [
+        ("features", "VENDOR_TOKEN", "VENDOR_TOKEN", false),
+        (
+            "profiles.work.features",
+            "VENDOR_TOKEN",
+            "VENDOR_TOKEN",
+            false,
+        ),
+        ("features", "vendor_token", "VENDOR_TOKEN", !cfg!(windows)),
+    ] {
+        let default_provider = format!(
+            "[{feature_path}.network_proxy.credentials.default]\n\
+             env = ['{base_source}']\n\
+             url_prefixes = ['https://default.example']\n"
+        );
+        let shared_provider = format!(
+            "[{feature_path}.network_proxy.credentials.shared]\n\
+             env = ['SHARED_TOKEN']\n\
+             patterns = ['shared_[a-z]+']\n"
+        );
+        let mut base = parse_toml(&format!("{default_provider}\n{shared_provider}"));
+        let overlay = parse_toml(&format!(
+            "[{feature_path}.network_proxy.credentials.override]\n\
+             env = ['{overlay_source}']\n\
+             url_prefixes = ['https://override.example']\n\
+             [{feature_path}.network_proxy.credentials.shared]\n\
+             url_prefixes = ['https://shared.example']\n"
+        ));
+
+        merge_toml_values(&mut base, &overlay);
+
+        let retained_default = if keep_default { &default_provider } else { "" };
+        let expected = parse_toml(&format!(
+            "{retained_default}\n\
+             [{feature_path}.network_proxy.credentials.override]\n\
+             env = ['{overlay_source}']\n\
+             url_prefixes = ['https://override.example']\n\
+             [{feature_path}.network_proxy.credentials.shared]\n\
+             env = ['SHARED_TOKEN']\n\
+             patterns = ['shared_[a-z]+']\n\
+             url_prefixes = ['https://shared.example']\n"
+        ));
+        assert_eq!(base, expected, "feature path: {feature_path}");
+    }
+}
+
+#[test]
+fn credential_provider_remapping_preserves_inherited_settings() {
+    let base = parse_toml(
+        r#"
+[features.network_proxy.credentials.a]
+env = ["OLD_AUTH"]
+patterns = ["acme_[a-z]{24}"]
+url_prefixes = ["https://a.example"]
+auth = ["token"]
+[features.network_proxy.credentials.b]
+env = ["OTHER_AUTH"]
+patterns = ["other_[a-z]{24}"]
+url_prefixes = ["https://b.example"]
+auth = ["bearer"]
+"#,
+    );
+
+    for new_a in ["NEW_AUTH", "OTHER_AUTH"] {
+        let mut merged = base.clone();
+        let mut expected = base.clone();
+        let providers = &mut expected["features"]["network_proxy"]["credentials"];
+        providers["a"]["env"] = TomlValue::Array(vec![new_a.into()]);
+        providers["b"]["env"] = TomlValue::Array(vec!["OLD_AUTH".into()]);
+        let overlay = parse_toml(&format!(
+            "[features.network_proxy.credentials.a]\n\
+             env = ['{new_a}']\n\
+             [features.network_proxy.credentials.b]\n\
+             env = ['OLD_AUTH']\n"
+        ));
+
+        merge_toml_values(&mut merged, &overlay);
+
+        assert_eq!(merged, expected);
+    }
 }
 
 /// Repeated opaque desktop overrides continue to replace their previous value.
@@ -605,4 +738,21 @@ exclude = []
 
         assert_eq!(base, overlay);
     }
+}
+
+#[test]
+fn sparse_overlay_preserves_unvisited_base_aliases() {
+    let mut base = parse_toml(
+        "[memories]\nno_memories_if_mcp_or_web_search = false\n[agents]\nmax_threads = 2",
+    );
+    let overlay = parse_toml("[agents]\nmax_depth = 3");
+
+    merge_toml_values(&mut base, &overlay);
+
+    assert_eq!(
+        base,
+        parse_toml(
+            "[memories]\nno_memories_if_mcp_or_web_search = false\n[agents]\nmax_concurrent_threads_per_session = 2\nmax_depth = 3",
+        ),
+    );
 }

@@ -2,19 +2,17 @@ use crate::config::NetworkDomainPermissions;
 use crate::config::NetworkMode;
 use crate::config::NetworkProxyConfig;
 use crate::config::NetworkUnixSocketPermissions;
-use crate::mitm::MitmState;
-use crate::mitm::MitmUpstreamConfig;
 use crate::mitm_hook::MitmHookConfig;
 use crate::mitm_hook::compile_mitm_hooks;
 use crate::mitm_hook::validate_mitm_hook_config;
 use crate::policy::DomainPattern;
-use crate::policy::compile_allowlist_globset;
-use crate::policy::compile_denylist_globset;
+use crate::policy::compile_allowlist;
+use crate::policy::compile_denylist;
 use crate::policy::is_global_wildcard_domain_pattern;
 use crate::runtime::ConfigState;
 use serde::Deserialize;
+use serde::Serialize;
 use std::collections::HashSet;
-use std::sync::Arc;
 
 pub use crate::runtime::BlockedRequest;
 pub use crate::runtime::BlockedRequestArgs;
@@ -23,7 +21,7 @@ pub use crate::runtime::NetworkProxyState;
 #[cfg(test)]
 pub(crate) use crate::runtime::network_proxy_state_for_policy;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NetworkProxyConstraints {
     pub enabled: Option<bool>,
     pub mode: Option<NetworkMode>,
@@ -57,9 +55,11 @@ pub struct PartialNetworkProxyConfig {
     pub mitm_hooks: Option<Vec<MitmHookConfig>>,
 }
 
-pub fn build_config_state(
+/// Compile rules without loading or creating a CA on the controller.
+pub(crate) fn build_policy_state(
     mut config: NetworkProxyConfig,
     constraints: NetworkProxyConstraints,
+    executor_os: crate::Platform,
 ) -> anyhow::Result<ConfigState> {
     if constraints.enabled == Some(false) {
         config.credential_broker = false;
@@ -74,31 +74,35 @@ pub fn build_config_state(
     if brokerage_created_default_allowlist {
         config.set_allowed_domains(vec!["*".to_string()]);
     }
-    crate::config::validate_unix_socket_allowlist_paths(&config)?;
+    anyhow::ensure!(
+        !config.transparent_tcp || (config.enabled && config.enable_socks5),
+        "transparent_tcp requires an enabled managed SOCKS5 proxy"
+    );
+    crate::config::validate_unix_socket_allowlist_paths(&config, executor_os)?;
     anyhow::ensure!(
         !config.credential_broker || config.mitm,
         "network.credential_broker requires network.mitm = true"
+    );
+    anyhow::ensure!(
+        config.mitm_ca.is_none() || config.mitm,
+        "network.mitm_ca requires network.mitm = true"
     );
     let allowed_domains = config.allowed_domains().unwrap_or_default();
     let denied_domains = config.denied_domains().unwrap_or_default();
     validate_non_global_wildcard_domain_patterns("network.denied_domains", &denied_domains)
         .map_err(NetworkProxyConstraintError::into_anyhow)?;
-    let deny_set = compile_denylist_globset(&denied_domains)?;
-    let allow_set = compile_allowlist_globset(&allowed_domains)?;
+    let deny_set = compile_denylist(&denied_domains)?;
+    let allow_set = compile_allowlist(&allowed_domains)?;
+    let review_set = compile_allowlist(&config.review_domains)?;
     let mitm_hooks = compile_mitm_hooks(&config)?;
-    let mitm = if config.mitm {
-        Some(Arc::new(MitmState::new(MitmUpstreamConfig {
-            allow_upstream_proxy: config.allow_upstream_proxy,
-        })?))
-    } else {
-        None
-    };
     Ok(ConfigState {
+        executor_os,
         config,
         brokerage_created_default_allowlist,
         allow_set,
         deny_set,
-        mitm,
+        review_set,
+        mitm: None,
         mitm_hooks,
         constraints,
         blocked: std::collections::VecDeque::new(),
@@ -209,7 +213,7 @@ pub fn validate_policy_against_constraints(
         .dangerously_allow_all_unix_sockets
         .unwrap_or(constraints.allow_unix_sockets.is_none());
     validate(
-        config.dangerously_allow_all_unix_sockets,
+        config.dangerously_allow_all_unix_sockets.unwrap_or(false),
         move |candidate| {
             if *candidate && !allow_all_unix_sockets {
                 Err(invalid_value(
@@ -224,7 +228,7 @@ pub fn validate_policy_against_constraints(
     )?;
 
     if let Some(allow_local_binding) = constraints.allow_local_binding {
-        validate(config.allow_local_binding, move |candidate| {
+        validate(config.allow_local_binding(), move |candidate| {
             if *candidate && !allow_local_binding {
                 Err(invalid_value(
                     "network.allow_local_binding",
@@ -372,14 +376,11 @@ pub fn validate_policy_against_constraints(
     }
 
     if let Some(allow_unix_sockets) = &constraints.allow_unix_sockets {
-        let allowed_set: HashSet<String> = allow_unix_sockets
-            .iter()
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
+        let allowed_set: HashSet<&str> = allow_unix_sockets.iter().map(String::as_str).collect();
         validate(config_allow_unix_sockets, move |candidate| {
             let mut invalid = Vec::new();
             for entry in candidate {
-                if !allowed_set.contains(&entry.to_ascii_lowercase()) {
+                if !allowed_set.contains(entry.as_str()) {
                     invalid.push(entry.clone());
                 }
             }

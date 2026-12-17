@@ -6,6 +6,7 @@
 //! Its entry notice is shared across chats until the backend confirms ordinary usage has recovered.
 
 use super::ChatWidget;
+use super::QueuedUserMessage;
 use super::luna_reserve_return::ReserveReturnModel;
 use crate::app_command::AppCommand;
 use crate::backend_banners::BackendBanner;
@@ -58,7 +59,7 @@ pub(super) struct BackendBannerState {
 }
 
 impl ChatWidget {
-    pub(super) fn restrict_model_picker_to_luna_reserve(&self) -> bool {
+    pub(crate) fn restrict_model_picker_to_luna_reserve(&self) -> bool {
         // A fresh account read can allow manual recovery even without a valid saved return model.
         self.current_model() == LUNA_RESERVE_MODEL
             && !self.backend_banner_state.ordinary_usage_recovered
@@ -67,9 +68,10 @@ impl ChatWidget {
     pub(crate) fn invalidate_ordinary_usage_recovery(&mut self) {
         // Keep the current banner, but never reuse permission from before a new hard stop.
         self.backend_banner_state.ordinary_usage_recovered = false;
+        self.sync_model_commands();
     }
 
-    pub(super) fn waiting_for_luna_reserve(&self) -> bool {
+    pub(crate) fn waiting_for_luna_reserve(&self) -> bool {
         self.current_model() != LUNA_RESERVE_MODEL
             && self
                 .backend_banner_state
@@ -221,7 +223,10 @@ impl ChatWidget {
             self.finalize_turn();
             self.input_queue
                 .queued_user_messages
-                .push_front(prompt.into());
+                .push_front(QueuedUserMessage {
+                    source: self.safety_buffering_source,
+                    ..QueuedUserMessage::from(prompt)
+                });
             self.input_queue
                 .queued_user_message_history_records
                 .push_front(super::UserMessageHistoryRecord::UserMessageText);
@@ -294,10 +299,13 @@ impl ChatWidget {
         self.backend_banner_state = std::mem::take(&mut previous.backend_banner_state);
         self.luna_reserve_notice_account_id = previous.luna_reserve_notice_account_id.take();
         self.backend_banner_state.dismissed |= self.reserve_notice_already_shown();
-        // Usage belongs to the account, so switching tasks must not reset the polling cadence
-        // or discard the already-known limits shown by /status.
+        // The task list can use a different local provider from the chat whose quota it inherits.
+        self.inherited_quota_provider = Some(previous.quota_provider_id().to_owned());
         self.rate_limit_snapshots_by_limit_id =
             std::mem::take(&mut previous.rate_limit_snapshots_by_limit_id);
+        self.quota_plan = previous.quota_plan.take();
+        self.refresh_billing_plan();
+        self.usage_notice_state = std::mem::take(&mut previous.usage_notice_state);
         self.codex_rate_limit_reached_type = previous.codex_rate_limit_reached_type;
         self.codex_spend_control_reached = previous.codex_spend_control_reached;
         self.backend_banner_state.presented = None;
@@ -320,6 +328,7 @@ impl ChatWidget {
                 && response.rate_limit_upsell.is_none()
                 && response.rate_limits.spend_control_reached != Some(true)
                 && response.rate_limits.rate_limit_reached_type.is_none();
+        self.sync_model_commands();
         if self.backend_banner_state.ordinary_usage_recovered {
             self.luna_reserve_notice_account_id = None;
         }
@@ -371,9 +380,11 @@ impl ChatWidget {
     }
 
     fn observe_backend_banner_view(&mut self) {
-        let (shown, dismissed) = self.bottom_pane.inline_banner_lifecycle();
-        self.backend_banner_state.shown |= shown;
-        self.backend_banner_state.dismissed |= dismissed;
+        if self.backend_banner_state.presented.is_some() {
+            let (shown, dismissed) = self.bottom_pane.inline_banner_lifecycle();
+            self.backend_banner_state.shown |= shown;
+            self.backend_banner_state.dismissed |= dismissed;
+        }
         self.backend_banner_state.dismissed |= self
             .backend_banner_state
             .picker_dismissed
@@ -411,7 +422,7 @@ impl ChatWidget {
         }
         let is_reserve = banner.is_some_and(|banner| banner.banner_type == LUNA_RESERVE_BANNER);
         let content = banner.map(|banner| {
-            let mut content = banner.actionable_banner();
+            let mut content = banner.actionable_banner(self.clock_format);
             if banner.banner_type == LUNA_RESERVE_BANNER
                 && self.current_model() != LUNA_RESERVE_MODEL
             {
@@ -429,6 +440,10 @@ impl ChatWidget {
             if self
                 .bottom_pane
                 .dismiss_view_by_id(super::rate_limits::RATE_LIMIT_SWITCH_PROMPT_VIEW_ID)
+                && matches!(
+                    self.rate_limit_switch_prompt,
+                    super::RateLimitSwitchPromptState::Shown
+                )
             {
                 // Replacing the view is not the user's decision to dismiss the prompt.
                 self.rate_limit_switch_prompt = super::RateLimitSwitchPromptState::Pending;
@@ -436,6 +451,8 @@ impl ChatWidget {
         }
         self.bottom_pane
             .dismiss_view_by_id(LUNA_RESERVE_RECOVERY_VIEW_ID);
+        self.retire_year_recap();
+        self.clear_security_setup_banner();
         match (is_reserve, content) {
             (true, Some(content)) => {
                 self.bottom_pane.set_inline_banner(/*banner*/ None);
@@ -505,6 +522,8 @@ impl ChatWidget {
     }
 
     pub(crate) fn clear_backend_banner(&mut self) {
+        self.retire_year_recap();
+        self.clear_security_setup_banner();
         self.backend_banner_state = BackendBannerState::default();
         self.backend_banner_notice_model = None;
         self.bottom_pane

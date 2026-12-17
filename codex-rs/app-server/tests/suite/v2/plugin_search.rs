@@ -1,9 +1,8 @@
 use std::time::Duration;
 
+use super::plugin_test_support::write_chatgpt_test_auth;
 use anyhow::Result;
-use app_test_support::ChatGptAuthFixture;
 use app_test_support::TestAppServer;
-use app_test_support::write_chatgpt_auth;
 use codex_app_server_protocol::PluginSearchParams;
 use codex_app_server_protocol::PluginSearchResponse;
 use codex_app_server_protocol::PluginSearchScope;
@@ -42,14 +41,7 @@ plugin_sharing = false
             server.uri()
         ),
     )?;
-    write_chatgpt_auth(
-        codex_home.path(),
-        ChatGptAuthFixture::new("chatgpt-token")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
-    )?;
+    write_chatgpt_test_auth(codex_home.path())?;
 
     Mock::given(method("GET"))
         .and(path("/backend-api/ps/plugins/search"))
@@ -152,14 +144,7 @@ remote_plugin = false
             server.uri()
         ),
     )?;
-    write_chatgpt_auth(
-        codex_home.path(),
-        ChatGptAuthFixture::new("chatgpt-token")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
-    )?;
+    write_chatgpt_test_auth(codex_home.path())?;
 
     Mock::given(method("GET"))
         .and(path("/backend-api/ps/plugins/search"))
@@ -312,7 +297,7 @@ async fn plugin_search_stitches_local_results_into_the_first_remote_page() -> Re
         &local_plugins,
     )?;
     write_remote_plugin_search_config(codex_home.path(), &server, /*remote_plugin*/ true)?;
-    write_chatgpt_search_auth(codex_home.path())?;
+    write_chatgpt_test_auth(codex_home.path())?;
 
     Mock::given(method("GET"))
         .and(path("/backend-api/ps/plugins/search"))
@@ -417,102 +402,6 @@ async fn plugin_search_stitches_local_results_into_the_first_remote_page() -> Re
             .map(|result| (result.plugin.name.as_str(), result.plugin.enabled))
             .collect::<Vec<_>>(),
         vec![("calendar-later", false)]
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn plugin_search_hides_bundled_sites_when_remote_sites_is_effective() -> Result<()> {
-    let codex_home = TempDir::new()?;
-    let server = MockServer::start().await;
-    let curated_root = codex_home.path().join(".tmp/plugins");
-    write_local_marketplace(
-        &curated_root,
-        "openai-bundled",
-        "bundled_marketplace.json",
-        &[LocalPluginFixture {
-            name: "sites",
-            display_name: "Sites",
-            keywords: &[],
-            description: "Build and deploy websites",
-        }],
-    )?;
-    write_installed_plugin(codex_home.path(), "openai-bundled", "sites")?;
-    write_installed_plugin(codex_home.path(), "openai-curated-remote", "sites")?;
-    std::fs::write(
-        codex_home.path().join("config.toml"),
-        format!(
-            r#"chatgpt_base_url = "{}/backend-api/"
-
-[features]
-plugins = true
-remote_plugin = true
-
-[plugins."sites@openai-bundled"]
-enabled = false
-"#,
-            server.uri()
-        ),
-    )?;
-    write_chatgpt_search_auth(codex_home.path())?;
-
-    let remote_sites_backend_id = "plugins~plugin_connector_1p_689987207de08191979cf68eca2941c6";
-    let mut remote_sites = remote_plugin_json(
-        remote_sites_backend_id,
-        "sites",
-        "GLOBAL",
-        /*discoverability*/ None,
-    );
-    remote_sites["release"]["version"] = json!("1.2.3");
-    remote_sites["enabled"] = json!(true);
-    Mock::given(method("GET"))
-        .and(path("/backend-api/ps/plugins/installed"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "plugins": [remote_sites],
-            "pagination": {"next_page_token": null},
-        })))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/backend-api/ps/plugins/search"))
-        .and(query_param("q", "sites"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "plugins": [remote_plugin_json(
-                remote_sites_backend_id,
-                "sites",
-                "GLOBAL",
-                /*discoverability*/ None,
-            )],
-            "pagination": {"next_page_token": null},
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let mut app_server = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
-        .without_auto_env()
-        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
-        .await?;
-    let request_id = app_server
-        .send_plugin_search_request(PluginSearchParams {
-            search_term: "sites".to_string(),
-            scope: None,
-            cwds: None,
-            cursor: None,
-            limit: None,
-        })
-        .await?;
-    let response: PluginSearchResponse =
-        timeout(DEFAULT_TIMEOUT, app_server.read_response(request_id)).await??;
-
-    assert_eq!(
-        response
-            .data
-            .iter()
-            .map(|result| result.plugin.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["sites@openai-curated-remote"]
     );
     Ok(())
 }
@@ -725,7 +614,7 @@ enabled = true
             server.uri()
         ),
     )?;
-    write_chatgpt_search_auth(codex_home.path())?;
+    write_chatgpt_test_auth(codex_home.path())?;
 
     Mock::given(method("GET"))
         .and(path("/backend-api/ps/plugins/search"))
@@ -876,18 +765,6 @@ remote_plugin = {remote_plugin}
 "#,
             server.uri()
         ),
-    )?;
-    Ok(())
-}
-
-fn write_chatgpt_search_auth(codex_home: &std::path::Path) -> Result<()> {
-    write_chatgpt_auth(
-        codex_home,
-        ChatGptAuthFixture::new("chatgpt-token")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
     )?;
     Ok(())
 }

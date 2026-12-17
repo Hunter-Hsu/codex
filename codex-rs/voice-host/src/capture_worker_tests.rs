@@ -6,14 +6,6 @@ use crate::transport::Transport;
 use codex_realtime_webrtc::AudioControls;
 use futures::future::BoxFuture;
 use pretty_assertions::assert_eq;
-use rtc::interceptor::Interceptor;
-use rtc::interceptor::NoopInterceptor;
-use rtc::interceptor::Packet;
-use rtc::interceptor::StreamInfo;
-use rtc::interceptor::TaggedPacket;
-use rtc::interceptor::interceptor;
-use rtc::sansio;
-use rtc::shared::error::Error;
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
@@ -23,26 +15,6 @@ use webrtc::peer_connection::PeerConnectionBuilder;
 use webrtc::peer_connection::PeerConnectionEventHandler;
 use webrtc::peer_connection::RTCIceGatheringState;
 use webrtc::peer_connection::RTCSessionDescription;
-
-// Consume remote RTP before the upstream track queue: receipt proves the packet
-// traversed negotiation, encryption, the loopback socket, and remote decryption.
-#[derive(Interceptor)]
-struct RemoteRtp {
-    #[next]
-    next: NoopInterceptor,
-    sender: mpsc::Sender<rtc::rtp::packet::Packet>,
-}
-
-#[interceptor]
-impl RemoteRtp {
-    #[overrides]
-    fn handle_read(&mut self, message: TaggedPacket) -> Result<(), Self::Error> {
-        if let Packet::Rtp(packet) = message.message {
-            self.sender.try_send(packet).unwrap();
-        }
-        Ok(())
-    }
-}
 
 struct Gathered(Arc<Notify>);
 
@@ -188,15 +160,15 @@ async fn capture_reaches_remote_rtp_and_mute_discards_queued_and_partial_audio()
         let (sender, mut received) = mpsc::channel(/*buffer*/ 32);
         let gathered = Arc::new(Notify::new());
         let (media, _) = AudioTrack::new().unwrap();
-        let mut settings = webrtc::peer_connection::SettingEngine::default();
-        settings.set_lite(/*lite*/ true);
+        let settings = webrtc::peer_connection::SettingEngineBuilder::new()
+            .with_lite(/*lite*/ true)
+            .build();
         let remote = PeerConnectionBuilder::new()
             .with_media_engine(media)
             .with_setting_engine(settings)
             .with_handler(Arc::new(Gathered(gathered.clone())))
-            .with_interceptor_registry(rtc::interceptor::Registry::from(RemoteRtp {
-                next: NoopInterceptor::new(),
-                sender,
+            .with_interceptor_registry(crate::incoming::rtp_registry(move |packet, _| {
+                sender.try_send(packet).unwrap()
             }))
             .with_udp_addrs(vec!["0.0.0.0:0"])
             .build()
@@ -267,12 +239,39 @@ async fn capture_reaches_remote_rtp_and_mute_discards_queued_and_partial_audio()
         worker.set_controls(muted()).unwrap();
         worker.set_controls(unmuted()).unwrap();
         let old_generation = worker.buffers.microphone.load(Ordering::Acquire);
-        now = Instant::now();
+        now = start + Duration::from_millis(before.len() as u64 * 20 + 580);
         enqueue(&worker, /*samples*/ 720, old_generation, now);
         assert_eq!(worker.service(&mut local.audio, || now).await.unwrap(), 0);
         enqueue(&worker, /*samples*/ 2_880, old_generation, now);
         worker.set_controls(muted()).unwrap();
         assert_eq!(worker.service(&mut local.audio, || now).await.unwrap(), 0);
+        let silence = received.recv().await.unwrap();
+        assert_eq!(
+            silence
+                .header
+                .timestamp
+                .wrapping_sub(before[0].header.timestamp),
+            before.len() as u32 * 960 + 27_840
+        );
+        let mut decoder = opus::Decoder::new(/*sample_rate*/ 48_000, opus::Channels::Mono).unwrap();
+        let mut decoded = [1.0; 960];
+        assert_eq!(
+            decoder
+                .decode_float(&silence.payload, &mut decoded, /*fec*/ false)
+                .unwrap(),
+            960
+        );
+        assert!(decoded.iter().all(|sample| sample.abs() < 0.0001));
+        assert_eq!(
+            silence.header.sequence_number,
+            before
+                .last()
+                .unwrap()
+                .header
+                .sequence_number
+                .wrapping_add(1)
+        );
+        assert!(received.try_recv().is_err());
 
         // A callback that began before mute may enqueue its old generation only
         // after unmute; a newly started callback may still carry an old device
@@ -296,20 +295,17 @@ async fn capture_reaches_remote_rtp_and_mute_discards_queued_and_partial_audio()
             .header
             .timestamp
             .wrapping_sub(before[0].header.timestamp);
+        assert_eq!(clock_gap % 960, 0);
         let expected_gap = (resumed.duration_since(start).as_secs_f64() * 48_000.0) as u32;
-        // Allow 1 ms for sample rounding without imposing a wall-clock throughput requirement.
+        // Real gaps advance by whole packets, keeping wall time within one
+        // packet without imposing a wall-clock throughput requirement.
         assert!(
-            clock_gap.abs_diff(expected_gap) <= 48,
+            clock_gap.abs_diff(expected_gap) <= 960,
             "received RTP clock gap: {clock_gap}, expected {expected_gap}"
         );
         assert_eq!(
             after[0].header.sequence_number,
-            before
-                .last()
-                .unwrap()
-                .header
-                .sequence_number
-                .wrapping_add(1)
+            silence.header.sequence_number.wrapping_add(1)
         );
         assert!(received.try_recv().is_err());
 
@@ -337,22 +333,77 @@ async fn capture_reaches_remote_rtp_and_mute_discards_queued_and_partial_audio()
         assert_eq!(worker.service(&mut local.audio, || now).await.unwrap(), 0);
         assert!(received.try_recv().is_err());
 
-        // Waiting behind a slow send cannot extend the capture freshness limit.
+        // Waiting behind a slow send discards stale audio without ending the session.
         let generation = worker.buffers.microphone.load(Ordering::Acquire);
         now = Instant::now() + Duration::from_secs(/*secs*/ 1);
         enqueue(&worker, /*samples*/ 2_880, generation, now);
         assert_eq!(worker.service(&mut local.audio, || now).await.unwrap(), 1);
         received.recv().await.unwrap();
         let stale = now + Duration::from_secs(/*secs*/ 1);
-        assert_eq!(
-            worker
-                .service(&mut local.audio, || stale)
-                .await
-                .unwrap_err()
-                .to_string(),
-            "voice processing fell behind"
-        );
+        assert_eq!(worker.service(&mut local.audio, || stale).await.unwrap(), 0);
         assert!(received.try_recv().is_err());
+        now = stale + Duration::from_millis(/*millis*/ 10);
+        enqueue(&worker, /*samples*/ 2_880, generation, now);
+        let resumed = receive_capture(&mut worker, &mut local, &mut received, now).await;
+        assert!(!resumed.is_empty());
+
+        // A saturated callback queue also retires partial processing state, then
+        // admits new capture once the worker catches up.
+        enqueue(&worker, /*samples*/ 2_880, generation, now);
+        worker
+            .buffers
+            .capture_dropped
+            .store(true, Ordering::Release);
+        assert_eq!(worker.service(&mut local.audio, || now).await.unwrap(), 0);
+        assert!(received.try_recv().is_err());
+        now += Duration::from_millis(/*millis*/ 70);
+        enqueue(&worker, /*samples*/ 2_880, generation, now);
+        assert!(
+            !receive_capture(&mut worker, &mut local, &mut received, now)
+                .await
+                .is_empty()
+        );
+
+        // A delayed worker must discard a full render-reference queue before
+        // it feeds stale speaker audio back into echo cancellation.
+        let mut output = [0.0_f32; BLOCK];
+        let mut output_state = super::super::OutputState::default();
+        for _ in 0..=worker.buffers.rendered.capacity() {
+            super::super::render_output(
+                &mut output,
+                /*channels*/ 1,
+                /*rate*/ 44_100.0,
+                now,
+                &worker.buffers,
+                &mut output_state,
+            );
+        }
+        assert_eq!(
+            worker.buffers.rendered.len(),
+            worker.buffers.rendered.capacity()
+        );
+        assert!(worker.buffers.render_dropped.load(Ordering::Acquire));
+        assert_eq!(worker.service(&mut local.audio, || now).await.unwrap(), 0);
+        assert!(worker.buffers.rendered.is_empty());
+        assert!(!worker.buffers.render_dropped.load(Ordering::Acquire));
+        assert!(!worker.buffers.failed.load(Ordering::Acquire));
+
+        now += Duration::from_millis(/*millis*/ 70);
+        super::super::render_output(
+            &mut output,
+            /*channels*/ 1,
+            /*rate*/ 44_100.0,
+            now,
+            &worker.buffers,
+            &mut output_state,
+        );
+        enqueue(&worker, /*samples*/ 2_880, generation, now);
+        assert!(
+            !receive_capture(&mut worker, &mut local, &mut received, now)
+                .await
+                .is_empty()
+        );
+        assert!(worker.buffers.rendered.is_empty());
         local.close().await.unwrap();
         remote.close().await.unwrap();
     })

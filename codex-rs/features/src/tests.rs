@@ -15,11 +15,12 @@ use toml::Table;
 use toml::Value as TomlValue;
 
 #[test]
-fn transcript_v2_resolves_explicit_config_overrides() {
-    let mut features = Features::with_defaults();
-    for enabled in [false, true, false] {
-        features.apply_map(&BTreeMap::from([("transcript_v2".to_string(), enabled)]));
-        assert_eq!(features.enabled(Feature::TranscriptV2), enabled);
+fn guardian_transcript_mode_rejects_invalid_values() {
+    for input in [
+        "[guardianv2]\ntranscript_mode = 'xml'",
+        "[guardianv2]\ntranscript_mode = true",
+    ] {
+        assert!(toml::from_str::<FeaturesToml>(input).is_err());
     }
 }
 
@@ -29,9 +30,32 @@ fn sleep_tool_config_rejects_unknown_mode() {
 }
 
 #[test]
+fn runtime_auth_config_accepts_modes_without_implicitly_enabling_the_feature() {
+    for mode in ["dual_header", "assertion_only"] {
+        let config: FeaturesToml =
+            toml::from_str(&format!("[runtime_agent_instances]\nmode = '{mode}'")).unwrap();
+        let mut features = Features::with_defaults();
+        features.apply_toml(&config);
+        assert!(!features.enabled(Feature::RuntimeAgentInstances));
+
+        let config: FeaturesToml = toml::from_str(&format!(
+            "[runtime_agent_instances]\nenabled = true\nmode = '{mode}'"
+        ))
+        .unwrap();
+        features.apply_toml(&config);
+        assert!(features.enabled(Feature::RuntimeAgentInstances));
+    }
+    assert!(
+        toml::from_str::<FeaturesToml>("[runtime_agent_instances]\nmode = 'credential_only'")
+            .is_err()
+    );
+}
+
+#[test]
 fn under_development_features_are_disabled_by_default() {
     for spec in crate::FEATURES {
-        if matches!(spec.stage, Stage::UnderDevelopment) {
+        // Instant interrupts are enabled by default while retaining their development stage.
+        if matches!(spec.stage, Stage::UnderDevelopment) && spec.id != Feature::InstantInterrupt {
             assert_eq!(
                 spec.default_enabled, false,
                 "feature `{}` is under development and must be disabled by default",
@@ -94,12 +118,40 @@ fn cwd_relative_turn_diffs_is_an_opt_in_map_feature() {
 }
 
 #[test]
-fn default_enabled_features_are_stable() {
+fn codex_apps_mcp_protocol_can_be_enabled_independently_of_generic_mcp() {
+    let features_toml = FeaturesToml::from(BTreeMap::from([
+        (Feature::CodexAppsMcp20260728.key().to_string(), true),
+        (Feature::Mcp20260728.key().to_string(), false),
+    ]));
+    let features = Features::from_sources(
+        FeatureConfigSource {
+            features: Some(&features_toml),
+            ..Default::default()
+        },
+        FeatureConfigSource::default(),
+        FeatureOverrides::default(),
+    );
+
+    assert_eq!(
+        (
+            features.enabled(Feature::CodexAppsMcp20260728),
+            features.enabled(Feature::Mcp20260728),
+        ),
+        (true, false),
+    );
+}
+
+#[test]
+fn default_enabled_features_have_shipped() {
     for spec in crate::FEATURES {
-        if spec.default_enabled {
+        // Instant interrupts are enabled by default while retaining their development stage.
+        if spec.default_enabled && spec.id != Feature::InstantInterrupt {
             assert!(
-                matches!(spec.stage, Stage::Stable | Stage::Removed),
-                "feature `{}` is enabled by default but is not stable/removed ({:?})",
+                matches!(
+                    spec.stage,
+                    Stage::Stable | Stage::Deprecated | Stage::Removed
+                ),
+                "feature `{}` is enabled by default at stage {:?}",
                 spec.key,
                 spec.stage
             );
@@ -163,14 +215,135 @@ fn guardian_v2_feature_config_preserves_boolean_toggle() {
 }
 
 #[test]
-fn guardian_thread_context_resolves_nested_config_and_profile_overrides() {
+fn guardian_v3_feature_config_resolves_base_and_profile_toggles() {
+    for (base, profile, enabled) in [
+        ("guardianv3 = true", "", true),
+        ("guardianv3 = false", "", false),
+        ("guardianv3 = [512, true, true, false, {}, {}, 1]", "", true),
+        ("[guardianv3]", "", false),
+        ("[guardianv3]\nenabled = true", "", true),
+        ("[guardianv3]\nenabled = false", "", false),
+        (
+            "[guardianv3]\nenabled = true",
+            "[guardianv3]\nenabled = false",
+            false,
+        ),
+        (
+            "[guardianv3]\nenabled = false",
+            "[guardianv3]\nenabled = true",
+            true,
+        ),
+        ("[guardianv3]\nenabled = true", "[guardianv3]", true),
+    ] {
+        let base = toml::from_str::<FeaturesToml>(base).expect("base features");
+        let profile = toml::from_str::<FeaturesToml>(profile).expect("profile features");
+        let features = Features::from_sources(
+            FeatureConfigSource {
+                features: Some(&base),
+                ..Default::default()
+            },
+            FeatureConfigSource {
+                features: Some(&profile),
+                ..Default::default()
+            },
+            FeatureOverrides::default(),
+        );
+        assert_eq!(features.enabled(Feature::GuardianV3), enabled);
+    }
+}
+
+#[test]
+fn guardian_v3_shadow_does_not_enable_live_review() {
+    let features: FeaturesToml =
+        toml::from_str("[guardianv3]\nshadow_enabled = true").expect("Guardian V3 shadow settings");
+    assert_eq!(
+        features.entries(),
+        BTreeMap::from([("guardianv3.shadow_enabled".to_owned(), true)])
+    );
+}
+
+#[test]
+fn guardian_v3_prompt_settings_do_not_implicitly_enable_the_feature() {
+    let features: FeaturesToml = toml::from_str(
+        r#"
+[guardianv3]
+message_board_in_memory = true
+shadow_board_limit_mib = 32
+shadow_variant_split = { dedicated_turn = 90, persistent = 10 }
+[guardianv3.housekeeper]
+routing_instructions = "Group related deployment evidence."
+batch_limit = { mode = "tokens", limit = 50000 }
+batch_timeout_ms = 15000
+[guardianv3.reviewer]
+retrieval_instructions = "Search before assessing deployments."
+"#,
+    )
+    .expect("Guardian V3 settings should deserialize");
+
+    assert!(features.entries().is_empty());
+    assert_eq!(
+        features.guardianv3,
+        Some(FeatureToml::Config(crate::GuardianV3ConfigToml {
+            shadow_board_limit_mib: std::num::NonZeroU32::new(32),
+            shadow_variant_split: Some(crate::GuardianV3ShadowVariantSplit {
+                dedicated_turn: 90,
+                persistent: 10,
+            }),
+            shadow_enabled: None,
+            enabled: None,
+            message_board_in_memory: Some(true),
+            housekeeper: Some(crate::GuardianV3HousekeeperConfigToml {
+                routing_instructions: Some("Group related deployment evidence.".to_owned()),
+                batch_limit: Some(crate::GuardianV3HousekeeperBatchLimit::Tokens(
+                    std::num::NonZeroU32::new(50_000).unwrap(),
+                )),
+                batch_timeout_ms: std::num::NonZeroU32::new(15_000),
+            }),
+            reviewer: Some(crate::GuardianV3ReviewerConfigToml {
+                retrieval_instructions: Some("Search before assessing deployments.".to_owned()),
+            }),
+            max_instruction_tokens: None,
+        }))
+    );
+}
+
+#[test]
+fn guardian_v3_shadow_split_requires_two_percentages_totaling_100() {
+    for split in [
+        "persistent = 100",
+        "dedicated_turn = 90, persistent = 9",
+        "dedicated_turn = 1, persistent = 100",
+        "dedicated_turn = 255, persistent = 101",
+    ] {
+        let input = format!("[guardianv3]\nshadow_variant_split = {{ {split} }}");
+        assert!(toml::from_str::<FeaturesToml>(&input).is_err(), "{split}");
+    }
+}
+
+#[test]
+fn guardian_v3_rejects_zero_limits() {
+    assert!(
+        toml::from_str::<FeaturesToml>(
+            "[guardianv3.housekeeper]\nbatch_limit = { mode = 'tokens', limit = 0 }"
+        )
+        .is_err()
+    );
+    assert!(toml::from_str::<FeaturesToml>("[guardianv3]\nshadow_board_limit_mib = 0").is_err());
+    assert!(
+        toml::from_str::<FeaturesToml>("[guardianv3.housekeeper]\nbatch_timeout_ms = 0").is_err()
+    );
+}
+
+#[test]
+fn guardian_thread_context_is_ignored_with_a_migration_notice() {
     let enabled_context = "[guardianv2]\nthread_context = true";
     let disabled_context = "[guardianv2]\nthread_context = false";
-    for (base, profile, enabled) in [
+    for (base, profile, deprecated) in [
         ("", "", false),
-        (disabled_context, "", false),
+        ("guardianv2 = false", "", false),
+        (disabled_context, "", true),
         (enabled_context, "", true),
-        (enabled_context, disabled_context, false),
+        (enabled_context, disabled_context, true),
         (disabled_context, enabled_context, true),
         (
             "[guardianv2]\nenabled = false\nthread_context = true",
@@ -191,11 +364,17 @@ fn guardian_thread_context_resolves_nested_config_and_profile_overrides() {
             },
             FeatureOverrides::default(),
         );
-        let mut expected = Features::with_defaults();
-        if enabled {
-            expected.enable(Feature::GuardianThreadContext);
-        }
-        assert_eq!(features.enabled_features(), expected.enabled_features());
+        assert_eq!(
+            features
+                .legacy_feature_usages()
+                .map(|usage| usage.alias.as_str())
+                .collect::<Vec<_>>(),
+            if deprecated {
+                vec!["features.guardianv2.thread_context"]
+            } else {
+                Vec::new()
+            },
+        );
     }
 }
 
@@ -210,6 +389,7 @@ persist_scores = true
 classifier_instructions = "Review this action"
 review_threshold = 0.65
 max_tool_call_lag = 2
+async_classifier_conversation_token_limit = 120000
 reasoning_effort = "minimal"
 max_action_tokens = 512
 max_classifier_instruction_tokens = 256
@@ -235,6 +415,13 @@ max_recent_non_user_entries = 12
     assert_eq!(
         features.guardianv2,
         Some(FeatureToml::Config(crate::GuardianV2ConfigToml {
+            async_elastic_budgeting: None,
+            async_elastic_sections: None,
+            sync_elastic_budgeting: None,
+            sync_elastic_sections: None,
+            transcript_mode: None,
+            async_classifier_mode: None,
+            async_classifier_conversation_token_limit: Some(120_000),
             enabled: Some(true),
             free_guardian: Some(true),
             thread_context: None,
@@ -295,6 +482,7 @@ fn guardian_v2_feature_config_rejects_invalid_settings() {
         "review_threshold = -0.1",
         "review_threshold = 1.1",
         "review_threshold = nan",
+        "async_classifier_conversation_token_limit = 0",
         "transcript.max_recent_non_user_entries = 0",
         "transcript.max_message_entry_tokens = 200\ntranscript.max_message_transcript_tokens = 100",
         "transcript.max_tool_entry_tokens = 200\ntranscript.max_tool_transcript_tokens = 100",
@@ -517,6 +705,28 @@ fn from_sources_applies_base_profile_and_overrides() {
 }
 
 #[test]
+fn code_mode_host_grpc_is_recognized_and_ignored() {
+    assert!(crate::is_known_feature_key("code_mode_host_grpc"));
+    for enabled in [false, true] {
+        let config: FeaturesToml = toml::from_str(&format!("code_mode_host_grpc = {enabled}"))
+            .expect("legacy transport setting should deserialize");
+        let mut features = Features::with_defaults();
+        features.apply_toml(&config);
+        assert_eq!(
+            features.enabled_features(),
+            Features::with_defaults().enabled_features()
+        );
+        assert_eq!(
+            features
+                .legacy_feature_usages()
+                .map(|usage| usage.feature)
+                .collect::<Vec<_>>(),
+            vec![Feature::CodeModeHostGrpc]
+        );
+    }
+}
+
+#[test]
 fn from_sources_ignores_removed_image_detail_original_feature_key() {
     let features_toml = FeaturesToml::from(BTreeMap::from([(
         "image_detail_original".to_string(),
@@ -622,6 +832,37 @@ fn from_sources_ignores_removed_apply_patch_freeform_feature_key() {
 }
 
 #[test]
+fn from_sources_accepts_and_ignores_removed_boolean_feature_values() {
+    for enabled in [false, true] {
+        let features_toml: FeaturesToml = toml::from_str(&format!(
+            "personality = {enabled}\nskill_search = {enabled}"
+        ))
+        .expect("legacy feature values should deserialize");
+        let source = FeatureConfigSource {
+            features: Some(&features_toml),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            Features::from_sources(
+                source,
+                FeatureConfigSource::default(),
+                FeatureOverrides::default(),
+            ),
+            Features::with_defaults()
+        );
+        assert_eq!(
+            Features::from_sources(
+                FeatureConfigSource::default(),
+                source,
+                FeatureOverrides::default(),
+            ),
+            Features::with_defaults()
+        );
+    }
+}
+
+#[test]
 fn from_sources_ignores_removed_plugin_hooks_feature_key() {
     let features_toml = FeaturesToml::from(BTreeMap::from([("plugin_hooks".to_string(), true)]));
 
@@ -687,11 +928,17 @@ usage_hint_text = "Custom delegation guidance."
 root_agent_usage_hint_text = "Root guidance."
 subagent_usage_hint_text = "Subagent guidance."
 subagent_developer_instructions = "Delegate carefully."
+preserve_fork_prefix = true
 multi_agent_mode_hint_text = "Custom mode guidance."
 tool_namespace = "agents"
 hide_spawn_agent_metadata = true
+expose_spawn_agent_environment_ids = true
 expose_spawn_agent_model_overrides = true
+expose_spawn_agent_service_tier = true
 wait_agent_enabled = false
+disable_native_tools = true
+disable_direct_message = true
+message_board_in_memory = true
 non_code_mode_only = true
 "#,
     )
@@ -714,11 +961,19 @@ non_code_mode_only = true
             root_agent_usage_hint_text: Some("Root guidance.".to_string()),
             subagent_usage_hint_text: Some("Subagent guidance.".to_string()),
             subagent_developer_instructions: Some("Delegate carefully.".to_string()),
+            preserve_fork_prefix: Some(true),
             multi_agent_mode_hint_text: Some("Custom mode guidance.".to_string()),
             tool_namespace: Some("agents".to_string()),
             hide_spawn_agent_metadata: Some(true),
             expose_spawn_agent_model_overrides: Some(true),
+            expose_spawn_agent_environment_ids: Some(true),
+            expose_spawn_agent_service_tier: Some(true),
             wait_agent_enabled: Some(false),
+            interrupt_at_item_boundary: None,
+            disable_native_tools: Some(true),
+            disable_direct_message: Some(true),
+            message_board_in_memory: Some(true),
+            message_board_remote: None,
             non_code_mode_only: Some(true),
         }))
     );
@@ -772,7 +1027,7 @@ fn unstable_warning_event_only_mentions_enabled_under_development_features() {
         "apply_patch_streaming_events".to_string(),
         TomlValue::Boolean(true),
     );
-    configured_features.insert("personality".to_string(), TomlValue::Boolean(true));
+    configured_features.insert("fast_mode".to_string(), TomlValue::Boolean(true));
     configured_features.insert("unknown".to_string(), TomlValue::Boolean(true));
 
     let mut features = Features::with_defaults();
@@ -790,7 +1045,7 @@ fn unstable_warning_event_only_mentions_enabled_under_development_features() {
         panic!("expected warning event");
     };
     assert!(message.contains("apply_patch_streaming_events"));
-    assert!(!message.contains("personality"));
+    assert!(!message.contains("fast_mode"));
     assert!(message.contains("/tmp/config.toml"));
 }
 
@@ -823,4 +1078,41 @@ code_mode = true
         "Under-development features enabled: code_mode. Under-development features are incomplete and may behave unpredictably. To suppress this warning, set `suppress_unstable_features_warning = true` in /tmp/config.toml.".to_string(),
         message
     );
+}
+
+#[test]
+fn retired_worktree_and_voice_config_overrides_are_ignored() {
+    for enabled in [false, true] {
+        let features_toml = FeaturesToml::from(BTreeMap::from([
+            ("worktrees".to_string(), enabled),
+            ("realtime_conversation".to_string(), enabled),
+        ]));
+        let features = Features::from_sources(
+            FeatureConfigSource {
+                features: Some(&features_toml),
+                ..Default::default()
+            },
+            FeatureConfigSource::default(),
+            FeatureOverrides::default(),
+        );
+        assert_eq!(features, Features::with_defaults());
+    }
+}
+
+#[test]
+fn model_change_suppression_config_preserves_omission_and_explicit_values() {
+    for (input, expected) in [
+        ("", false),
+        ("suppress_model_change_announcements = false", false),
+        ("suppress_model_change_announcements = true", true),
+    ] {
+        let config: FeaturesToml = toml::from_str(input).unwrap();
+        let mut features = Features::with_defaults();
+        features.apply_toml(&config);
+        assert_eq!(
+            features.enabled(Feature::SuppressModelChangeAnnouncements),
+            expected,
+            "{input}"
+        );
+    }
 }

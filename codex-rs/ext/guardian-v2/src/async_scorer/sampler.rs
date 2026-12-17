@@ -2,55 +2,61 @@
 //! Both transports share request identity, retry, cancellation, and output handling.
 
 mod connection_pool;
+mod execution;
+mod response;
+mod telemetry;
 
+pub(super) use telemetry::SampledScore;
+
+use super::request::PreparedRequest;
+use super::score::PendingScore;
+use codex_login::AuthOwner;
 use connection_pool::ConnectionPool;
-use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 
 use codex_api::ApiError;
 use codex_api::Reasoning;
 use codex_api::ReasoningContext;
-use codex_api::ResponseEvent;
 use codex_api::ResponsesApiRequest;
-use codex_api::ResponsesEndpoint;
-use codex_api::TransportError;
+use codex_context_fragments::RenderedFragment;
+use codex_core::SharedModelsManager;
+use codex_core::cyber_access_program::ApiKeyCyberAccessPrograms;
 use codex_extension_api::ExtensionMetrics;
+use codex_history::CompactionCheckpoint;
+use codex_history::ResponseItemEnvelope;
 use codex_http_client::HttpClientFactory;
 use codex_login::AgentIdentityAuthPolicy;
-use codex_login::UnauthorizedRecovery;
 use codex_model_provider::SharedModelProvider;
-use codex_protocol::ResponseItemId;
+use codex_model_provider::WorkspaceRoutingContext;
 use codex_protocol::error::CodexErr;
-use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::TokenUsage;
-use http::StatusCode;
-use serde_json::json;
+use codex_protocol::turn_input::CyberAccessProgram;
 use thiserror::Error;
+use tokio::sync::Mutex;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+pub(super) const INPUT_TOKEN_MARGIN: usize = 256;
 pub(crate) const MODEL: &str = "gpt-5.6-luna";
 pub(crate) const CLASSIFICATION_TOKEN_USAGE_METRIC: &str =
     "codex.guardian_v2.classification.token_usage";
 const MAX_OUTPUT_BYTES: usize = 8 * 1024;
 pub(super) const INITIAL_WEBSOCKET_CONNECTIONS: usize = if cfg!(test) { 2 } else { 8 };
 const MAX_CONCURRENT_REQUESTS: usize = 16;
-const MAX_SAMPLING_RETRIES: usize = 2;
-const RESPONSES_LITE_METADATA_KEY: &str =
-    "ws_request_header_x_openai_internal_codex_responses_lite";
-const TURN_METADATA_KEY: &str = "x-codex-turn-metadata";
 
 /// Host-owned provider, authentication, and attribution for one Luna connection.
 pub struct LunaSamplerConfig {
+    pub quote_guardian_replies: bool,
     /// Provider and credentials selected for the owning thread.
     pub provider: SharedModelProvider,
+    /// Provider and feature policy shared with ordinary model requests.
+    pub api_key_cyber_access_programs: ApiKeyCyberAccessPrograms,
+    /// False when the parent host confines its explicit program to that thread.
+    pub inherit_parent_cyber_access_program: bool,
+    /// Routing scope and retained configuration layers for the owning thread.
+    pub workspace_routing: WorkspaceRoutingContext,
     /// Effective proxy, custom-CA, and cookie configuration.
     pub http_client_factory: HttpClientFactory,
     /// Agent-identity policy selected for the owning thread.
@@ -63,34 +69,64 @@ pub struct LunaSamplerConfig {
     pub thread_id: String,
     /// Optional host-resolved request originator.
     pub originator: Option<String>,
-    /// Whether this thread may use the unmetered Guardian classifier endpoint.
-    pub free_guardian: bool,
     /// Optional inference service tier.
     pub service_tier: Option<String>,
+    /// Host-selected catalog, initialized when scoring needs Luna metadata.
+    pub(super) guardian_catalog: Option<SharedModelsManager>,
     /// Luna model's host-resolved encrypted-compaction compatibility hash.
     pub luna_compaction_hash: Option<String>,
+    /// Complete input allowance resolved for the classifier model.
+    pub max_input_tokens: usize,
     /// Host-provided metrics capability with the owning session's attribution.
     pub metrics: Option<Arc<dyn ExtensionMetrics>>,
 }
 
+/// Shutdown must wait for a cancelled stream and any detached usage write.
+pub(super) struct ClassifierUsage {
+    pub(super) thread: Arc<codex_core::CodexThread>,
+    pub(super) parent_turn_id: String,
+    pub(super) _active: tokio::sync::watch::Receiver<bool>,
+}
+
 /// One tool-less Luna classification request.
 pub struct LunaSamplingRequest {
+    /// Generator selected by the owning session for response items.
+    pub context_ids: codex_thread_context_ids::ThreadContextIds,
+    /// Cyber selection captured from the owning turn; Daybreak reviews use Blue.
+    pub cyber_access_program: Option<CyberAccessProgram>,
     /// ID of the response handling the classified tool.
     pub parent_response_id: Option<String>,
-    /// Trusted instructions describing the requested classification.
-    pub instructions: String,
+    /// Trusted classifier instructions with their role and content attribution.
+    pub instructions: RenderedFragment,
     /// Composed evidence messages, with roles, annotations and content order intact.
+    #[cfg(test)]
     pub input: Vec<ResponseItem>,
     /// Opaque parent compaction to reuse only for compatible model configurations.
     pub parent_compaction: Option<ResponseItem>,
-    /// Host-selected compatibility hash for the supplied parent checkpoint.
-    pub parent_compaction_hash: Option<String>,
     /// Reasoning budget explicitly selected for this request.
     pub reasoning_effort: ReasoningEffort,
     /// Owning turn that initiated this classification, not the classifier turn.
     pub parent_turn_id: String,
     /// Trusted causal root of the owning turn, absent when unknown or ambiguous.
     pub root_turn_id: Option<String>,
+    pub(super) usage: Option<Arc<ClassifierUsage>>,
+    /// Sampling expiry remains active until its response finishes draining.
+    pub(super) pending_score: Option<PendingScore>,
+    /// Responses turn ID for this classifier execution.
+    pub(super) turn_id: Uuid,
+}
+
+/// Admitted retained input and Luna settings consumed together at execution.
+pub(super) struct ConversationSample {
+    pub(super) input: PreparedRequest,
+    pub(super) sampling: LunaSamplingRequest,
+}
+
+/// Usage belongs to the exact completed prefix that can be replayed on the next check.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RetainedHistory {
+    pub(super) items: Vec<ResponseItemEnvelope>,
+    pub(super) reported_tokens: Option<usize>,
 }
 
 /// Failures returned while connecting or sampling the Luna model.
@@ -111,62 +147,30 @@ pub enum LunaSamplerError {
     /// The response exceeded the bounded output limit.
     #[error("Luna response exceeded the output limit")]
     OutputTooLarge,
-    /// A newer classification replaced this request when the pool was full.
+    /// The classification expired, lost its owning generation, or was replaced at capacity.
     #[error("Luna request was superseded by a newer classification")]
     Superseded,
-    /// The supplied parent checkpoint cannot be consumed by this Luna configuration.
-    #[error("parent compaction is incompatible with Luna")]
-    IncompatibleCompaction,
-}
-
-struct ActiveRequest {
-    supersede: oneshot::Sender<()>,
-    scored: Arc<AtomicBool>,
-}
-
-fn record_token_usage(metrics: Option<&dyn ExtensionMetrics>, token_usage: Option<&TokenUsage>) {
-    let (Some(metrics), Some(token_usage)) = (metrics, token_usage) else {
-        return;
-    };
-
-    for (token_type, value) in [
-        ("total", token_usage.total_tokens.max(0)),
-        ("input", token_usage.input_tokens.max(0)),
-        ("cached_input", token_usage.cached_input()),
-        (
-            "cache_write_input",
-            token_usage.cache_write_input_tokens.max(0),
-        ),
-        ("non_cached_input", token_usage.non_cached_input()),
-        ("output", token_usage.output_tokens.max(0)),
-        (
-            "reasoning_output",
-            token_usage.reasoning_output_tokens.max(0),
-        ),
-    ] {
-        metrics.histogram(
-            CLASSIFICATION_TOKEN_USAGE_METRIC,
-            value,
-            &[("token_type", token_type)],
-        );
-    }
+    /// Root evidence could not be checked for this classification.
+    #[error("Guardian root evidence unavailable")]
+    RootEvidenceUnavailable,
+    /// The complete classifier input exceeded the model allowance.
+    #[error("Luna input exceeds the complete request budget")]
+    InputTooLarge,
+    /// The retained conversation already owns its maximum outstanding work.
+    #[error("Guardian conversation queue is full")]
+    QueueFull,
 }
 
 /// Runs bounded Luna classifications over pooled WebSockets or HTTP.
 pub struct LunaSampler {
     config: Arc<LunaSamplerConfig>,
     connections: Arc<ConnectionPool>,
-    active_requests: Mutex<VecDeque<ActiveRequest>>,
+    catalog_initialization_lock: Arc<Mutex<()>>,
 }
 
 impl LunaSampler {
-    /// A checkpoint is reusable only when both models declare the same nonempty hash.
-    pub(super) fn supports_parent_compaction(&self, parent_hash: Option<&str>) -> bool {
-        parent_hash
-            .zip(self.config.luna_compaction_hash.as_deref())
-            .is_some_and(|(parent_hash, luna_hash)| {
-                !parent_hash.is_empty() && parent_hash == luna_hash
-            })
+    pub(super) fn supports_parent_compaction(&self, checkpoint: CompactionCheckpoint<'_>) -> bool {
+        checkpoint.is_compatible_with(self.config.luna_compaction_hash.as_deref())
     }
 
     pub(super) fn new(config: LunaSamplerConfig) -> Self {
@@ -174,151 +178,114 @@ impl LunaSampler {
         Self {
             connections: ConnectionPool::new(Arc::clone(&config)),
             config,
-            active_requests: Mutex::new(VecDeque::with_capacity(MAX_CONCURRENT_REQUESTS)),
+            catalog_initialization_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    pub(super) async fn ensure_catalog_initialized(&self) {
+        if let Some(catalog) = &self.config.guardian_catalog {
+            catalog
+                .ensure_initialized(self.config.http_client_factory.clone())
+                .await;
+        }
+    }
+
+    /// Retry catalog discovery without delaying tool dispatch or overlapping retries.
+    pub(super) fn retry_catalog_initialization_in_background(
+        self: &Arc<Self>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let catalog = self.config.guardian_catalog.as_ref()?;
+        if !catalog.needs_initialization() {
+            return None;
+        }
+        let guard = Arc::clone(&self.catalog_initialization_lock)
+            .try_lock_owned()
+            .ok()?;
+        let sampler = Arc::clone(self);
+        Some(tokio::spawn(async move {
+            let _guard = guard;
+            sampler.ensure_catalog_initialized().await;
+        }))
+    }
+
+    pub(super) fn max_input_tokens(&self) -> usize {
+        self.config.max_input_tokens
     }
 
     pub(super) async fn prewarm(&self) {
-        if let Some(refill) = self.connections.replenish() {
-            let _ = refill.await;
+        self.connections.prewarm().await;
+    }
+
+    fn auth_owner(&self) -> Option<AuthOwner> {
+        let provider = &self.config.provider;
+        if provider.info().auth.is_none() {
+            codex_model_provider::request_auth_owner(provider.as_ref())
+        } else {
+            None
         }
     }
 
-    async fn retry_after_failure(
-        &self,
-        error: &LunaSamplerError,
-        auth_recovery: &mut Option<UnauthorizedRecovery>,
-        retries: &mut usize,
-    ) -> bool {
-        let retryable = match error {
-            LunaSamplerError::ConnectionTimeout
-            | LunaSamplerError::Api(
-                ApiError::Retryable { .. }
-                | ApiError::RateLimitExceeded { .. }
-                | ApiError::Stream(_)
-                | ApiError::ServerOverloaded,
-            )
-            | LunaSamplerError::Api(ApiError::Transport(
-                TransportError::RetryLimit
-                | TransportError::Timeout
-                | TransportError::Connection(_)
-                | TransportError::Network(_),
-            )) => true,
-            LunaSamplerError::Api(ApiError::Transport(TransportError::Http { status, .. }))
-            | LunaSamplerError::Api(ApiError::Api { status, .. }) => {
-                if *status == StatusCode::UNAUTHORIZED {
-                    let Some(recovery) = auth_recovery.as_mut() else {
-                        return false;
-                    };
-                    if !recovery.has_next() || recovery.next().await.is_err() {
-                        return false;
-                    }
-                    self.connections.clear();
-                    return true;
-                } else {
-                    status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
-                }
-            }
-            LunaSamplerError::Provider(_)
-            | LunaSamplerError::MissingOutput
-            | LunaSamplerError::OutputTooLarge
-            | LunaSamplerError::Superseded
-            | LunaSamplerError::IncompatibleCompaction
-            | LunaSamplerError::Api(
-                ApiError::Transport(TransportError::Build(_))
-                | ApiError::ContextWindowExceeded
-                | ApiError::QuotaExceeded
-                | ApiError::UsageNotIncluded
-                | ApiError::RateLimit(_)
-                | ApiError::InvalidRequest { .. }
-                | ApiError::MisalignmentPolicyViolation { .. }
-                | ApiError::CyberPolicy { .. },
-            ) => false,
-        };
-        if retryable && *retries < MAX_SAMPLING_RETRIES {
-            *retries += 1;
-            return true;
-        }
-        false
-    }
-
-    /// Sends one tool-less classification request using an available transport.
-    pub async fn sample(&self, request: LunaSamplingRequest) -> Result<String, LunaSamplerError> {
-        if request.parent_compaction.is_some()
-            && !self.supports_parent_compaction(request.parent_compaction_hash.as_deref())
-        {
-            return Err(LunaSamplerError::IncompatibleCompaction);
-        }
-        // A classification is its own inference turn; retries keep that identity.
-        let turn_id = Uuid::now_v7().to_string();
-        let parent_response_id = request.parent_response_id;
-        let parent_turn_id = request.parent_turn_id;
-        let root_turn_id = request.root_turn_id;
+    /// Builds fresh classifier setup with stable IDs before evidence selection.
+    pub(super) fn prepare_setup(request: &LunaSamplingRequest) -> Vec<ResponseItemEnvelope> {
         let mut input = vec![
-            ResponseItem::AdditionalTools {
+            ResponseItemEnvelope::new(ResponseItem::AdditionalTools {
                 id: None,
                 role: "developer".to_owned(),
-                tools: Vec::new(),
-            },
-            ResponseItem::Message {
-                id: None,
-                role: "developer".to_owned(),
-                content: vec![ContentItem::InputText {
-                    text: request.instructions,
-                }],
-                phase: None,
-                internal_chat_message_metadata_passthrough: None,
-            },
+                tools: Arc::from([]),
+            }),
+            ResponseItemEnvelope::new(ResponseItem::from(request.instructions.clone())),
         ];
-        if let Some(parent_compaction) = request.parent_compaction {
-            input.push(parent_compaction);
-        }
-        let mut evidence = request.input;
-        for item in &mut evidence {
-            if let ResponseItem::Message { content, .. } = item {
-                for content in content {
-                    if let ContentItem::InputImage { detail, .. } = content {
-                        *detail = None;
-                    }
-                }
-            }
-        }
+        input.extend(
+            request
+                .parent_compaction
+                .clone()
+                .map(ResponseItemEnvelope::new),
+        );
+        Self::assign_item_ids(request, &mut input);
+        input
+    }
+
+    /// Assigns IDs and counts prepared setup and evidence, excluding committed history.
+    pub(super) fn finish_input(
+        request: &LunaSamplingRequest,
+        mut input: Vec<ResponseItemEnvelope>,
+        evidence: Vec<ResponseItemEnvelope>,
+    ) -> (Vec<ResponseItemEnvelope>, usize) {
         input.extend(evidence);
+        Self::assign_item_ids(request, &mut input);
+        let tokens = input
+            .iter()
+            .map(|item| codex_guardian_context::estimate_input_tokens(&item.item))
+            .fold(0usize, usize::saturating_add);
+        (input, tokens)
+    }
+
+    fn assign_item_ids(request: &LunaSamplingRequest, input: &mut [ResponseItemEnvelope]) {
         // Assign IDs once so retries reuse the same input item identities.
-        for item in &mut input {
+        for item in input {
             if item.id().is_none()
                 && let Some(prefix) = item.id_prefix()
             {
-                item.set_id(Some(ResponseItemId::new(prefix)));
+                item.set_id(Some(request.context_ids.next_item(prefix)));
             }
         }
-        let total_tokens = input
-            .iter()
-            .map(codex_guardian_context::estimate_input_tokens)
-            .fold(0usize, usize::saturating_add);
-        if let Some(metrics) = self.config.metrics.as_deref() {
-            for (component, tokens) in [
-                ("existing_context", 0),
-                ("new_input", total_tokens),
-                ("total", total_tokens),
-            ] {
-                metrics.histogram_with_boundaries(
-                    codex_guardian_context::REQUEST_TOKENS_METRIC,
-                    i64::try_from(tokens).unwrap_or(i64::MAX),
-                    codex_guardian_context::REQUEST_TOKENS_BOUNDARIES,
-                    &[("target", "async"), ("component", component)],
-                );
-            }
-        }
-        let mut request = ResponsesApiRequest {
+    }
+
+    fn execution(
+        &self,
+        request: &LunaSamplingRequest,
+        input: Vec<ResponseItem>,
+        auth_owner: Option<AuthOwner>,
+    ) -> execution::SamplingExecution {
+        let api_request = ResponsesApiRequest {
+            request_country: Default::default(),
             model: MODEL.to_owned(),
-            instructions: String::new(),
             input,
             tools: None,
             tool_choice: "none".to_owned(),
             parallel_tool_calls: false,
             reasoning: Some(Reasoning {
-                effort: Some(request.reasoning_effort),
+                effort: Some(request.reasoning_effort.clone()),
                 summary: None,
                 context: Some(ReasoningContext::AllTurns),
             }),
@@ -328,197 +295,90 @@ impl LunaSampler {
             include: Vec::new(),
             service_tier: None,
             prompt_cache_key: Some(format!("guardian-v2:{}", self.config.thread_id)),
+            prompt_cache_options: None,
             text: None,
             client_metadata: None,
             access_programs: None,
         };
-        let (supersede, mut superseded) = oneshot::channel();
-        let scored = Arc::new(AtomicBool::new(false));
-        {
-            let mut active_requests = self
-                .active_requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active_requests.retain(|request| !request.supersede.is_closed());
-            if active_requests.len() == MAX_CONCURRENT_REQUESTS {
-                let oldest_scored = active_requests
-                    .iter()
-                    .position(|request| request.scored.load(Ordering::Relaxed))
-                    .unwrap_or(0);
-                if let Some(oldest) = active_requests.remove(oldest_scored) {
-                    let _ = oldest.supersede.send(());
-                }
-            }
-            active_requests.push_back(ActiveRequest {
-                supersede,
-                scored: Arc::clone(&scored),
-            });
+        execution::SamplingExecution {
+            auth_owner,
+            cyber_access_program: codex_guardian_reviewer::guardian_cyber_access_program(
+                request
+                    .cyber_access_program
+                    .filter(|_| self.config.inherit_parent_cyber_access_program),
+            ),
+            config: Arc::clone(&self.config),
+            connections: Arc::clone(&self.connections),
+            request: api_request,
+            turn_id: request.turn_id.to_string(),
+            parent_response_id: request.parent_response_id.clone(),
+            parent_turn_id: request.parent_turn_id.clone(),
+            root_turn_id: request.root_turn_id.clone(),
+            usage: request.usage.clone(),
         }
-        let mut retries = 0;
-        let mut auth_recovery = self
-            .config
-            .provider
-            .auth_manager()
-            .map(|manager| manager.unauthorized_recovery());
-        'retry: loop {
-            let lease = match tokio::select! {
-                biased;
-                _ = &mut superseded => return Err(LunaSamplerError::Superseded),
-                lease = self.connections.lease() => lease,
-            } {
-                Ok(lease) => lease,
-                Err(error) => {
-                    if self
-                        .retry_after_failure(&error, &mut auth_recovery, &mut retries)
-                        .await
-                    {
-                        continue;
-                    }
-                    return Err(error);
-                }
-            };
-            request.service_tier = if lease.endpoint == ResponsesEndpoint::GuardianClassifier {
-                None
-            } else {
-                self.config.service_tier.clone()
-            };
-            let thread_id = &lease.thread_id;
-            let mut turn_metadata = json!({
-                "session_id": self.config.session_id,
-                "thread_id": thread_id,
-                "guardian_classifier_source_thread_id": self.config.thread_id,
-                "turn_id": turn_id,
-                "parent_turn_id": parent_turn_id,
-                "thread_source": "guardian_classifier",
-            });
-            let mut client_metadata = HashMap::from([
-                ("session_id".to_owned(), self.config.session_id.clone()),
-                ("thread_id".to_owned(), thread_id.clone()),
-                ("turn_id".to_owned(), turn_id.clone()),
-                ("parent_turn_id".to_owned(), parent_turn_id.clone()),
-                ("x-openai-subagent".to_owned(), "guardian".to_owned()),
-                // Classifier requests do not advance their own context window.
-                ("x-codex-window-id".to_owned(), format!("{thread_id}:0")),
-                (RESPONSES_LITE_METADATA_KEY.to_owned(), "true".to_owned()),
-            ]);
-            if let Some(root_turn_id) = &root_turn_id {
-                client_metadata.insert("root_turn_id".to_owned(), root_turn_id.clone());
-                turn_metadata["root_turn_id"] = json!(root_turn_id);
-            }
-            client_metadata.insert(TURN_METADATA_KEY.to_owned(), turn_metadata.to_string());
-            if lease.endpoint == ResponsesEndpoint::GuardianClassifier
-                && let Some(parent_response_id) = &parent_response_id
-            {
-                client_metadata.insert("parent_response_id".to_owned(), parent_response_id.clone());
-            }
-            request.client_metadata = Some(client_metadata);
-            let mut stream = match tokio::select! {
-                biased;
-                _ = &mut superseded => return Err(LunaSamplerError::Superseded),
-                stream = lease.stream_request(&request) => stream,
-            } {
-                Ok(stream) => stream,
-                Err(error) => {
-                    let error = LunaSamplerError::Api(error);
-                    if self
-                        .retry_after_failure(&error, &mut auth_recovery, &mut retries)
-                        .await
-                    {
-                        continue;
-                    }
-                    return Err(error);
-                }
-            };
+    }
 
-            let mut output = String::new();
-            while let Some(event) = tokio::select! {
-                biased;
-                _ = &mut superseded => {
-                    return if scored.load(Ordering::Relaxed) && !output.is_empty() {
-                        Ok(output)
-                    } else {
-                        Err(LunaSamplerError::Superseded)
-                    };
-                }
-                event = stream.rx_event.recv() => event,
-            } {
-                let event = match event {
-                    Ok(event) => event,
-                    Err(error) => {
-                        let error = LunaSamplerError::Api(error);
-                        if self
-                            .retry_after_failure(&error, &mut auth_recovery, &mut retries)
-                            .await
-                        {
-                            continue 'retry;
-                        }
-                        return Err(error);
-                    }
-                };
-                match event {
-                    ResponseEvent::OutputTextDelta(delta) => {
-                        if delta.is_empty() {
-                            continue;
-                        }
-                        if delta.len() > MAX_OUTPUT_BYTES {
-                            return Err(LunaSamplerError::OutputTooLarge);
-                        }
-                        // The first output token is the complete classification.
-                        // Later output cannot revise that decision; drain it only
-                        // to preserve connection reuse and token accounting.
-                        scored.store(true, Ordering::Relaxed);
-                        let mut remaining_events = stream.rx_event;
-                        let metrics = self.config.metrics.clone();
-                        tokio::spawn(async move {
-                            while let Some(event) = tokio::select! {
-                                biased;
-                                _ = &mut superseded => None,
-                                event = remaining_events.recv() => event,
-                            } {
-                                match event {
-                                    Ok(ResponseEvent::Completed { token_usage, .. }) => {
-                                        record_token_usage(
-                                            metrics.as_deref(),
-                                            token_usage.as_ref(),
-                                        );
-                                        lease.reuse();
-                                        break;
-                                    }
-                                    Err(_) => break,
-                                    _ => {}
-                                }
-                            }
-                        });
-                        return Ok(delta);
-                    }
-                    ResponseEvent::OutputItemDone(ResponseItem::Message {
-                        role, content, ..
-                    }) if role == "assistant" => {
-                        for item in content {
-                            if let ContentItem::OutputText { text } = item {
-                                output.push_str(&text);
-                            }
-                        }
-                    }
-                    ResponseEvent::Completed { token_usage, .. } => {
-                        record_token_usage(self.config.metrics.as_deref(), token_usage.as_ref());
-                        lease.reuse();
-                        if !output.is_empty() {
-                            return Ok(output);
-                        }
-                        return Err(LunaSamplerError::MissingOutput);
-                    }
-                    _ => {}
-                }
-                if output.len() > MAX_OUTPUT_BYTES {
-                    return Err(LunaSamplerError::OutputTooLarge);
-                }
-                if !output.is_empty() {
-                    scored.store(true, Ordering::Relaxed);
+    /// Publishes the early score and returns only validated, completed history.
+    pub(super) async fn sample_retained(
+        &self,
+        sample: ConversationSample,
+        ready: oneshot::Sender<Result<SampledScore, LunaSamplerError>>,
+    ) -> Option<RetainedHistory> {
+        let ConversationSample {
+            input: review_request,
+            sampling,
+        } = sample;
+        let auth_owner = self.auth_owner();
+        let mut completion = execution::RetainedCompletion {
+            ready: Some(ready),
+            output: Some(Vec::new()),
+            early_score: None,
+            reported_tokens: None,
+            remaining_tokens: review_request
+                .max_input_tokens
+                .saturating_sub(INPUT_TOKEN_MARGIN)
+                .saturating_sub(review_request.input_tokens),
+        };
+        // Transport sees model items; delivery proof follows the unchanged input prefix.
+        let (input, metadata): (Vec<_>, Vec<_>) = review_request
+            .input
+            .into_iter()
+            .map(|envelope| (envelope.item, envelope.metadata))
+            .unzip();
+        let mut execution = self.execution(&sampling, input, auth_owner);
+        // Only the request sees tool outputs. Restore native replies for transcript deduplication.
+        let mut native_replies = Vec::new();
+        if self.config.quote_guardian_replies {
+            for (index, item) in execution.request.input.iter_mut().enumerate() {
+                if let Some(output) = codex_guardian_context::subagent_reply_output(item) {
+                    native_replies.push((index, std::mem::replace(item, output)));
                 }
             }
-            return Err(LunaSamplerError::MissingOutput);
         }
+        execution.request.include = vec!["reasoning.encrypted_content".to_owned()];
+        let mut telemetry = telemetry::SamplingTelemetry::new(
+            self.config.metrics.clone(),
+            sampling.pending_score.clone(),
+        );
+        let result = execution.run(&mut completion, &mut telemetry).await;
+        for (index, item) in native_replies {
+            execution.request.input[index] = item;
+        }
+        let reported_tokens = completion.reported_tokens;
+        execution
+            .request
+            .input
+            .extend(completion.finish(result, &mut telemetry)?);
+        Some(RetainedHistory {
+            items: execution
+                .request
+                .input
+                .into_iter()
+                .zip(metadata.into_iter().chain(std::iter::repeat(None)))
+                .map(|(item, metadata)| ResponseItemEnvelope { item, metadata })
+                .collect(),
+            reported_tokens,
+        })
     }
 }
 

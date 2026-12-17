@@ -7,7 +7,7 @@ use std::sync::PoisonError;
 use codex_protocol::mcp::OPENAI_ELICITATION_EXTENSION_ID;
 
 use rmcp::RoleClient;
-use rmcp::model::ClientInfo;
+use rmcp::model::ClientConfig;
 use rmcp::model::ClientResult;
 use rmcp::model::CustomRequest;
 use rmcp::model::CustomResult;
@@ -68,7 +68,7 @@ pub(crate) struct ElicitationClientService {
 }
 
 // A notification handler can run before its request handler. Never evict an early
-// cancellation: after saturation, cancel new verifications for this connection.
+// cancellation: after saturation, cancel new elicitations for this connection.
 const MAX_EARLY_CANCELLATIONS: usize = 1024;
 
 #[derive(Default)]
@@ -94,8 +94,21 @@ impl Drop for PendingVerification {
 }
 
 impl ElicitationClientService {
+    /// Retains protocol validation and cancellation dispatch while isolating the caller's inputs.
+    pub(crate) fn for_request(
+        &self,
+        send_elicitation: Arc<SendElicitation>,
+        pause_state: ElicitationPauseState,
+    ) -> Self {
+        Self {
+            send_elicitation,
+            pause_state,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn new(
-        client_info: ClientInfo,
+        client_info: ClientConfig,
         send_elicitation: SendElicitation,
         pause_state: ElicitationPauseState,
     ) -> Self {
@@ -142,7 +155,7 @@ impl ElicitationClientService {
         let request = restore_context_meta(request, meta);
         let user_verification = matches!(&request, Elicitation::UserVerification { .. });
         let (cancel_tx, cancel_rx) = oneshot::channel();
-        let _pending = if user_verification {
+        let _pending = {
             let mut cancellations = self
                 .pending_verifications
                 .lock()
@@ -151,32 +164,37 @@ impl ElicitationClientService {
                 return Ok(ElicitationResponse {
                     action: ElicitationAction::Cancel,
                     content: None,
-                    meta: None,
+                    meta: user_verification.then(|| {
+                        if cancellations.saturated {
+                            crate::UserVerificationReason::ApprovalUnavailable
+                        } else {
+                            crate::UserVerificationReason::Interrupted
+                        }
+                        .into_meta()
+                    }),
                 });
             }
             cancellations.pending.insert(id.clone(), cancel_tx);
-            Some(PendingVerification {
+            PendingVerification {
                 request_id: id.clone(),
                 cancellations: Arc::clone(&self.pending_verifications),
-            })
-        } else {
-            None
+            }
         };
         let _pause = self.pause_state.enter();
         let response = tokio::select! {
             biased;
-            _ = ct.cancelled(), if user_verification => {
+            _ = ct.cancelled() => {
                 return Ok(ElicitationResponse {
                     action: ElicitationAction::Cancel,
                     content: None,
-                    meta: None,
+                    meta: user_verification.then(|| crate::UserVerificationReason::Interrupted.into_meta()),
                 });
             }
-            _ = cancel_rx, if user_verification => {
+            _ = cancel_rx => {
                 return Ok(ElicitationResponse {
                     action: ElicitationAction::Cancel,
                     content: None,
-                    meta: None,
+                    meta: user_verification.then(|| crate::UserVerificationReason::Interrupted.into_meta()),
                 });
             }
             response = (self.send_elicitation)(id, request) => response,
@@ -270,24 +288,8 @@ impl Service<RoleClient> for ElicitationClientService {
                 if request.method == OPENAI_ELICITATION_METHOD
                     && self.supports_openai_elicitation_form =>
             {
-                let params = request
-                    .params_as::<OpenAiElicitationRequestParams>()
-                    .map_err(|err| {
-                        rmcp::ErrorData::invalid_params(err.to_string(), /*data*/ None)
-                    })?
-                    .ok_or_else(|| {
-                        rmcp::ErrorData::invalid_params("missing params", /*data*/ None)
-                    })?;
-                let OpenAiElicitationRequestParams::Form(params) = params;
                 let response = self
-                    .create_elicitation(
-                        Elicitation::OpenAiElicitationForm {
-                            meta: params.meta,
-                            message: params.message,
-                            requested_schema: params.requested_schema,
-                        },
-                        context,
-                    )
+                    .create_elicitation(openai_elicitation_form(request)?, context)
                     .await?;
                 Ok(ClientResult::CustomResult(elicitation_response_result(
                     response,
@@ -319,7 +321,6 @@ impl Service<RoleClient> for ElicitationClientService {
         context: NotificationContext<RoleClient>,
     ) -> Result<(), rmcp::ErrorData> {
         if let ServerNotification::CancelledNotification(cancelled) = &notification
-            && self.supports_user_verification
             && let Some(request_id) = cancelled.params.request_id.as_ref()
         {
             let mut cancellations = self
@@ -348,7 +349,7 @@ impl Service<RoleClient> for ElicitationClientService {
         .await
     }
 
-    fn get_info(&self) -> ClientInfo {
+    fn get_info(&self) -> ClientConfig {
         <LoggingClientHandler as Service<RoleClient>>::get_info(&self.handler)
     }
 }
@@ -374,6 +375,21 @@ fn openai_form_elicitation(request: CustomRequest) -> Result<Elicitation, rmcp::
     })
 }
 
+pub(crate) fn openai_elicitation_form(
+    request: CustomRequest,
+) -> Result<Elicitation, rmcp::ErrorData> {
+    let params = request
+        .params_as::<OpenAiElicitationRequestParams>()
+        .map_err(|err| rmcp::ErrorData::invalid_params(err.to_string(), /*data*/ None))?
+        .ok_or_else(|| rmcp::ErrorData::invalid_params("missing params", /*data*/ None))?;
+    let OpenAiElicitationRequestParams::Form(params) = params;
+    Ok(Elicitation::OpenAiElicitationForm {
+        meta: params.meta,
+        message: params.message,
+        requested_schema: params.requested_schema,
+    })
+}
+
 fn restore_context_meta(
     mut request: Elicitation,
     mut context_meta: RequestMetaObject,
@@ -385,12 +401,13 @@ fn restore_context_meta(
     }
 
     match &mut request {
-        Elicitation::UserVerification { .. } => {}
         Elicitation::Mcp(request) => request
             .meta_mut()
             .get_or_insert_with(RequestMetaObject::new)
             .extend(context_meta),
-        Elicitation::OpenAiForm { meta, .. } | Elicitation::OpenAiElicitationForm { meta, .. } => {
+        Elicitation::OpenAiForm { meta, .. }
+        | Elicitation::OpenAiElicitationForm { meta, .. }
+        | Elicitation::UserVerification { meta, .. } => {
             let meta = meta
                 .get_or_insert_with(|| Value::Object(Map::new()))
                 .as_object_mut();

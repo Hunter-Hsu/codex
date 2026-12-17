@@ -1,6 +1,6 @@
-use super::KEY_CHORD_TIMEOUT;
 use super::KeyChordMatch;
 use super::KeyChordMatcher;
+use super::KeymapActionId;
 use super::KeymapContextSet;
 use super::dispatch_binding;
 use crate::key_hint;
@@ -15,9 +15,9 @@ use codex_config::types::KeybindingsSpec;
 use codex_config::types::TuiKeymap;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
 use pretty_assertions::assert_eq;
 use std::collections::HashSet;
-use tokio::time::Instant;
 
 fn binding(spec: &str) -> KeybindingsSpec {
     KeybindingsSpec::One(KeybindingSpec(spec.to_string()))
@@ -30,6 +30,64 @@ fn bindings(specs: &[&str]) -> KeybindingsSpec {
             .map(|spec| KeybindingSpec((*spec).to_string()))
             .collect(),
     )
+}
+
+#[test]
+fn conversation_only_reserves_standalone_keys_copy_and_quit_shortcuts() {
+    let path = "tui.keymap.global.hide_all_sidebars";
+    let singles = ["o", "f7", "ctrl-/", "ctrl-с"];
+    let layouts = ["ctrl-с o", "leader ctrl-в"];
+    let quit = ["leader ctrl-shift-c", "ctrl-shift-d o"];
+    let copy = ["leader super-c", "super-c o"];
+    let mut config = TuiKeymap::default();
+    for spec in singles.into_iter().chain(layouts).chain(quit).chain(copy) {
+        config.global.hide_all_sidebars = Some(binding(spec));
+        let error = RuntimeKeymap::for_session(&config, /*workspace*/ true).unwrap_err();
+        assert!(error.contains(path), "{spec}: {error}");
+    }
+
+    config.global.leader = Some(bindings(&["ctrl-x", "ctrl-с", "ctrl-super-ч"]));
+    config.global.hide_all_sidebars = Some(binding("leader o"));
+    let error = RuntimeKeymap::for_session(&config, /*workspace*/ true).unwrap_err();
+    assert!(error.contains(path), "{error}");
+
+    // Do not invalidate an existing keymap when installing the new implicit default.
+    config.global.hide_all_sidebars = None;
+    let runtime = RuntimeKeymap::for_session(&config, /*workspace*/ true).unwrap();
+    let prefixes = runtime
+        .chords
+        .bindings
+        .iter()
+        .filter(|binding| binding.action == KeymapActionId::HIDE_ALL_SIDEBARS)
+        .map(|binding| binding.chord.prefix)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        prefixes,
+        vec![
+            key_hint::ctrl(KeyCode::Char('x')),
+            super::parse_keybinding("ctrl-super-ч").unwrap()
+        ]
+    );
+}
+
+#[test]
+fn conversation_only_prefixes_cannot_silently_replace_existing_shortcuts() {
+    let mut config = TuiKeymap::default();
+    for (prefix, action) in [("f7", "composer.undo"), ("f8", "chat.toggle_voice")] {
+        config.global.hide_all_sidebars = Some(binding(&format!("{prefix} o")));
+        let error = RuntimeKeymap::for_session(&config, /*workspace*/ true).unwrap_err();
+        assert!(error.contains(action), "{error}");
+    }
+    // A captured literal Ctrl-X chord can coexist with named leader shortcuts.
+    config.global.hide_all_sidebars = Some(bindings(&["leader o", "ctrl-x 9", "f7 o"]));
+    config.composer.undo = Some(binding("f10"));
+    let runtime = RuntimeKeymap::for_session(&config, /*workspace*/ true).expect("F7 is now free");
+    for spec in ["leader o", "leader a", "ctrl-x 9"] {
+        assert!(
+            runtime.chords.bindings.iter().any(|b| b.spec == spec),
+            "{spec}"
+        );
+    }
 }
 
 #[test]
@@ -122,12 +180,10 @@ fn default_vim_jump_top_uses_contextual_gg_chords() {
         let mut matcher = KeyChordMatcher::default();
         let contexts = KeymapContextSet::new(context);
         assert!(matches!(
-            matcher.advance(g, &runtime.chords, contexts, Instant::now()),
+            matcher.advance(g, &runtime.chords, contexts),
             KeyChordMatch::Pending(_)
         ));
-        let KeyChordMatch::Completed(event) =
-            matcher.advance(g, &runtime.chords, contexts, Instant::now())
-        else {
+        let KeyChordMatch::Completed(event) = matcher.advance(g, &runtime.chords, contexts) else {
             panic!("gg must dispatch the active Vim jump action");
         };
         assert!(target.is_pressed(event));
@@ -190,6 +246,54 @@ fn allows_shared_prefixes_with_distinct_completions() {
     config.global.copy = Some(binding("ctrl-x ctrl-o"));
 
     RuntimeKeymap::from_config(&config).expect("prefix trie can branch on the second stroke");
+
+    // Fill the budget immediately after the existing sidebar chooser shortcut.
+    let mut config = TuiKeymap::default();
+    config.global.leader = Some(KeybindingsSpec::Many(
+        (1..=16)
+            .map(|n| KeybindingSpec(format!("super-f{n}")))
+            .collect(),
+    ));
+    config.global.open_transcript = Some(KeybindingsSpec::Many(
+        ["", "shift-", "alt-"]
+            .into_iter()
+            .flat_map(|modifier| {
+                (1..=19).map(move |n| KeybindingSpec(format!("leader {modifier}f{n}")))
+            })
+            .take(45)
+            .collect(),
+    ));
+    let runtime = RuntimeKeymap::for_session(&config, /*workspace*/ true).unwrap();
+    assert_eq!(
+        runtime
+            .chords
+            .bindings
+            .iter()
+            .filter(|b| b.is_leader())
+            .count(),
+        super::MAX_LEADER_CHORD_BINDINGS
+    );
+    assert_eq!(
+        crate::keymap_setup::active_binding_specs(&runtime, "global", "focus_sidebar_tabs")
+            .unwrap(),
+        ["leader t"]
+    );
+    assert!(
+        runtime
+            .primary_hint(KeymapContext::Global, "sidebar_up")
+            .is_none()
+    );
+}
+
+#[test]
+fn allows_super_modified_character_prefixes_and_leaders() {
+    let mut config = TuiKeymap::default();
+    config.global.leader = Some(binding("super-k"));
+    config.global.open_transcript = Some(binding("leader super-t"));
+    config.global.copy = Some(binding("super-o super-c"));
+
+    RuntimeKeymap::from_config(&config)
+        .expect("Super-modified characters do not intercept ordinary text input");
 }
 
 #[test]
@@ -353,15 +457,13 @@ fn physical_dispatch_tokens_do_not_clear_pending_chords() {
     config.global.open_transcript = Some(binding("ctrl-x ctrl-t"));
     let keymap = RuntimeKeymap::from_config(&config).expect("valid chord keymap");
     let contexts = KeymapContextSet::new(KeymapContext::Global);
-    let now = Instant::now();
     let mut matcher = KeyChordMatcher::default();
 
     assert!(matches!(
         matcher.advance(
             key_event(key_hint::ctrl(KeyCode::Char('x'))),
             &keymap.chords,
-            contexts,
-            now,
+            contexts
         ),
         KeyChordMatch::Pending(_)
     ));
@@ -369,7 +471,7 @@ fn physical_dispatch_tokens_do_not_clear_pending_chords() {
     let action = keymap_action_id("global", "open_transcript").expect("known keymap action");
     let token = dispatch_binding(action).expect("internal dispatch token");
     assert_eq!(
-        matcher.advance(key_event(token), &keymap.chords, contexts, now),
+        matcher.advance(key_event(token), &keymap.chords, contexts),
         KeyChordMatch::Ignored
     );
     assert!(matcher.is_pending());
@@ -377,8 +479,7 @@ fn physical_dispatch_tokens_do_not_clear_pending_chords() {
         matcher.advance(
             key_event(key_hint::ctrl(KeyCode::Char('t'))),
             &keymap.chords,
-            contexts,
-            now,
+            contexts
         ),
         KeyChordMatch::Completed(_)
     ));
@@ -391,7 +492,6 @@ fn matching_chords_dispatches_the_active_context_action() {
     config.editor.move_line_start = Some(binding("ctrl-x home"));
     config.list.jump_top = Some(binding("ctrl-x home"));
     let runtime = RuntimeKeymap::from_config(&config).expect("non-overlapping chord contexts");
-    let now = Instant::now();
 
     for (context, prefix, completion, target, other) in [
         (
@@ -418,15 +518,12 @@ fn matching_chords_dispatches_the_active_context_action() {
     ] {
         let mut matcher = KeyChordMatcher::default();
         assert!(matches!(
-            matcher.advance(prefix, &runtime.chords, KeymapContextSet::new(context), now,),
+            matcher.advance(prefix, &runtime.chords, KeymapContextSet::new(context)),
             KeyChordMatch::Pending(_)
         ));
-        let KeyChordMatch::Completed(dispatch_event) = matcher.advance(
-            completion,
-            &runtime.chords,
-            KeymapContextSet::new(context),
-            now,
-        ) else {
+        let KeyChordMatch::Completed(dispatch_event) =
+            matcher.advance(completion, &runtime.chords, KeymapContextSet::new(context))
+        else {
             panic!("second stroke must complete the active context chord");
         };
         assert!(target.is_pressed(dispatch_event));
@@ -434,45 +531,193 @@ fn matching_chords_dispatches_the_active_context_action() {
     }
 }
 
-#[test]
-fn matcher_cancels_on_escape_context_change_and_timeout() {
+#[tokio::test(start_paused = true)]
+async fn matcher_cancels_on_escape_context_change_and_timeout() {
     let mut config = TuiKeymap::default();
     config.list.jump_top = Some(binding("ctrl-x ctrl-t"));
     let runtime = RuntimeKeymap::from_config(&config).expect("valid list chord");
     let list = KeymapContextSet::new(KeymapContext::List);
     let pager = KeymapContextSet::new(KeymapContext::Pager);
     let prefix = key_event(key_hint::ctrl(KeyCode::Char('x')));
-    let now = Instant::now();
 
     let mut matcher = KeyChordMatcher::default();
     assert!(matches!(
-        matcher.advance(prefix, &runtime.chords, list, now),
+        matcher.advance(prefix, &runtime.chords, list),
         KeyChordMatch::Pending(_)
     ));
     assert_eq!(
         matcher.advance(
             KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE),
             &runtime.chords,
-            list,
-            now,
+            list
         ),
         KeyChordMatch::Cancelled
     );
 
     assert!(matches!(
-        matcher.advance(prefix, &runtime.chords, list, now),
+        matcher.advance(prefix, &runtime.chords, list),
         KeyChordMatch::Pending(_)
     ));
-    assert!(matcher.expire(pager, now));
+    assert_eq!(matcher.expire(pager), Some(list));
+    matcher.advance(prefix, &runtime.chords, list);
+    tokio::time::advance(super::KEY_CHORD_TIMEOUT).await;
+    assert_eq!(
+        matcher.advance(
+            key_event(key_hint::ctrl(KeyCode::Char('t'))),
+            &runtime.chords,
+            list
+        ),
+        KeyChordMatch::PassThrough,
+    );
+}
 
+#[test]
+fn context_transition_discards_prefix_before_routing_the_next_stroke() {
+    let mut config = TuiKeymap::default();
+    config.list.jump_top = Some(binding("ctrl-x home"));
+    config.pager.jump_top = Some(binding("ctrl-x home"));
+    let runtime =
+        RuntimeKeymap::from_config(&config).expect("non-overlapping list and pager chords");
+    let mut matcher = KeyChordMatcher::default();
     assert!(matches!(
-        matcher.advance(prefix, &runtime.chords, list, now),
+        matcher.advance(
+            key_event(key_hint::ctrl(KeyCode::Char('x'))),
+            &runtime.chords,
+            KeymapContextSet::new(KeymapContext::List),
+        ),
         KeyChordMatch::Pending(_)
     ));
-    assert!(matcher.expire(list, now + KEY_CHORD_TIMEOUT));
+    assert_eq!(
+        matcher.advance(
+            KeyCode::Home.into(),
+            &runtime.chords,
+            KeymapContextSet::new(KeymapContext::Pager),
+        ),
+        KeyChordMatch::PassThrough
+    );
+    assert!(!matcher.is_pending());
 }
 
 fn key_event(binding: crate::key_hint::KeyBinding) -> KeyEvent {
     let (code, modifiers) = binding.parts();
     KeyEvent::new(code, modifiers)
+}
+
+#[test]
+fn activity_context_preserves_list_chords_and_its_remapped_focus_toggle() {
+    let config = serde_json::from_value(serde_json::json!({
+        "global": {"copy": "ctrl-x c", "focus_activity": "f12 t"},
+        "list": {"jump_top": "ctrl-x c"},
+    }))
+    .unwrap();
+    let runtime =
+        RuntimeKeymap::from_config(&config).expect("existing disjoint contexts remain valid");
+    for (contexts, prefix, completion, target, other) in [
+        (
+            KeymapContextSet::new(KeymapContext::Global),
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            KeyCode::Char('c'),
+            &runtime.app.copy,
+            &runtime.list.jump_top,
+        ),
+        (
+            KeymapContextSet::activity(),
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            KeyCode::Char('c'),
+            &runtime.list.jump_top,
+            &runtime.app.copy,
+        ),
+        (
+            KeymapContextSet::activity(),
+            KeyCode::F(12).into(),
+            KeyCode::Char('t'),
+            &runtime.app.focus_activity,
+            &runtime.list.jump_top,
+        ),
+    ] {
+        let mut matcher = KeyChordMatcher::default();
+        assert!(matches!(
+            matcher.advance(prefix, &runtime.chords, contexts),
+            KeyChordMatch::Pending(_)
+        ));
+        let KeyChordMatch::Completed(event) =
+            matcher.advance(completion.into(), &runtime.chords, contexts)
+        else {
+            panic!("active action chord must complete");
+        };
+        assert!(target.is_pressed(event));
+        assert!(!other.is_pressed(event));
+    }
+
+    let mut matcher = KeyChordMatcher::default();
+    matcher.advance(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        &runtime.chords,
+        KeymapContextSet::activity(),
+    );
+    assert_eq!(
+        matcher.pending.unwrap().actions(&runtime.chords)[0]
+            .0
+            .action,
+        "jump_top"
+    );
+    matcher.cancel();
+    let combined = KeymapContextSet::new(KeymapContext::List).with(KeymapContext::Global);
+    assert!(matches!(
+        matcher.advance(KeyCode::F(12).into(), &runtime.chords, combined),
+        KeyChordMatch::Pending(_)
+    ));
+    assert_eq!(matcher.expire(KeymapContextSet::activity()), Some(combined));
+    assert!(!matcher.is_pending());
+}
+
+#[test]
+fn warning_context_keeps_local_chords_ahead_of_copy_and_hides_unreachable_hints() {
+    let config = serde_json::from_value(serde_json::json!({
+        "global":{"copy":"ctrl-x c", "open_agents":"ctrl-x a"},
+        "list":{"jump_bottom":"ctrl-x c"}
+    }))
+    .unwrap();
+    let runtime = RuntimeKeymap::from_config(&config).unwrap();
+    let mut matcher = KeyChordMatcher::default();
+    let contexts = KeymapContextSet::warnings();
+    let prefix = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    matcher.advance(prefix, &runtime.chords, contexts);
+    let actions = matcher.pending.unwrap().actions(&runtime.chords);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].0.action, "jump_bottom");
+    let KeyChordMatch::Completed(event) =
+        matcher.advance(KeyCode::Char('c').into(), &runtime.chords, contexts)
+    else {
+        panic!("list action")
+    };
+    assert!(runtime.list.jump_bottom.is_pressed(event));
+    assert!(!runtime.app.copy.is_pressed(event));
+}
+
+#[test]
+fn cloud_picker_preserves_composer_undo_and_stays_hidden_in_edit_only_popups() {
+    let picker = keymap_action_id("global", "choose_cloud_environment").unwrap();
+    let undo = keymap_action_id("composer", "undo").unwrap();
+    let editor = KeymapContextSet::new(KeymapContext::Editor).with(KeymapContext::Composer);
+
+    assert!(
+        editor
+            .with_cloud_environment_selection()
+            .contains_action(undo)
+    );
+    assert!(!KeymapContextSet::composer_edit_only().contains_action(picker));
+}
+
+#[test]
+fn composer_undo_defaults_yield_without_shadowing_vim_redo() {
+    let mut config = TuiKeymap::default();
+    config.global.leader = Some(binding("f7"));
+    config.composer.history_search_previous = Some(binding("alt-h"));
+    config.composer.redo = Some(binding("ctrl-r f6"));
+    let runtime = RuntimeKeymap::from_config(&config).unwrap();
+    let undo = KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE);
+    let redo = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert!(!runtime.composer.undo.is_pressed(undo));
+    assert!(runtime.vim_normal.redo.is_pressed(redo));
 }

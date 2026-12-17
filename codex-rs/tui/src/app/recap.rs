@@ -1,28 +1,28 @@
-//! Determines when an unfocused conversation is ready for an automatic recap.
+//! Schedules and generates bounded recaps through the existing temporary request path.
 //! The TUI opt-out suppresses automatic scheduling and requests, but not manual `/recap`.
 
-use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::App;
 use crate::app_event::AppEvent;
 use crate::app_event::RecapTrigger;
 use crate::app_event_sender::AppEventSender;
 use crate::app_server_session::AppServerSession;
-use crate::history_cell::AgentMarkdownCell;
-use crate::history_cell::AgentMessageCell;
-use crate::history_cell::HistoryCell;
+use crate::app_server_session::ThreadSettingsOwner;
 use crate::history_cell::ThreadRecapHistoryCell;
 use crate::history_cell::ThreadRecapLoadingCell;
-use crate::history_cell::UserHistoryCell;
 use crate::pager_overlay::Overlay;
 use crate::temporary_structured_request::TemporaryStructuredThreadOptions;
+use crate::temporary_structured_request::TemporaryThreadKind;
 use crate::temporary_structured_request::run_temporary_structured_turn;
 use crate::temporary_structured_request::start_temporary_thread;
 use crate::temporary_structured_request::unsubscribe_temporary_thread;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnStatus;
+use codex_context_fragments::ContextualUserFragment;
+use codex_context_fragments::RecapPrompt;
 use codex_protocol::ThreadId;
 use serde::Deserialize;
 use serde_json::Value;
@@ -33,138 +33,74 @@ use uuid::Uuid;
 
 const MIN_COMPLETED_TURNS: usize = 3;
 const MIN_TURNS_BETWEEN_RECAPS: usize = 2;
-pub(super) const RECAP_DELAY: Duration = Duration::from_secs(/*secs*/ 3 * 60);
-const RECAP_HISTORY_MAX_TURNS: usize = 8;
-const RECAP_MAX_CHARS: usize = 320;
+pub(super) const RECAP_DELAY: Duration = Duration::from_secs(/*secs*/ 30 * 60);
+const RECAP_MAX_CHARS: usize = 700;
+const RECAP_NEXT_MAX_CHARS: usize = 200;
 const RECAP_RETRY_DELAY: Duration = Duration::from_secs(/*secs*/ 30);
 const MANUAL_RECAP_FAILURE_MESSAGE: &str = "Could not generate a recap. Please try again.";
 const MANUAL_RECAP_IN_PROGRESS_MESSAGE: &str = "A recap is already being generated.";
 const MANUAL_RECAP_EMPTY_HISTORY_MESSAGE: &str = "There is no conversation history to recap.";
-const RECAP_PROMPT_PREFIX: &str = concat!(
-    "Write a brief catch-up for a user returning to this Codex task. ",
-    "In at most 40 words and one or two plain-text sentences, explain the ",
-    "objective, what was completed or learned, and the next step or blocker. ",
-    "Mention changed files, tests, approvals, or requested decisions only ",
-    "when relevant. Never claim changes were made or tests passed unless ",
-    "the conversation confirms it. If the task is complete, say so instead ",
-    "of inventing more work. Use the user's language; omit greetings, ",
-    "markdown, lists, and tool chatter.\n\nRecent conversation:\n",
-);
-pub(super) const RECAP_PROMPT_MAX_BYTES: usize = 900;
+const CLOUD_RECAP_UNAVAILABLE_MESSAGE: &str =
+    "Conversation recaps are not available for cloud conversations.";
+#[cfg(test)]
+pub(super) const RECAP_PROMPT_MAX_BYTES: usize = RecapPrompt::MAX_BYTES;
 
-fn render_recap_message(role: &str, content: &str, max_bytes: usize) -> Option<String> {
-    let prefix = format!("{role}: ");
-    let content_budget = max_bytes.checked_sub(prefix.len())?;
-    let end = content.floor_char_boundary(content_budget.min(content.len()));
-    Some(format!("{prefix}{}", &content[..end]))
-}
+#[path = "recap_history.rs"]
+mod history;
+use history::recap_history;
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct GeneratedRecap {
-    recap: String,
-}
-
-fn recap_history(cells: &[Arc<dyn HistoryCell>]) -> String {
-    let mut messages = Vec::new();
-    let mut user_turns = 0;
-
-    for cell in cells.iter().rev() {
-        let is_user = cell.as_any().is::<UserHistoryCell>();
-
-        let role = if is_user {
-            "User"
-        } else if cell.as_any().is::<AgentMarkdownCell>() || cell.as_any().is::<AgentMessageCell>()
-        {
-            "Assistant"
-        } else {
-            continue;
-        };
-
-        let content = cell
-            .raw_lines()
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let content = content.trim();
-        if content.is_empty() {
-            continue;
-        }
-
-        messages.push((role, content.to_string()));
-
-        if is_user {
-            user_turns += 1;
-            if user_turns == RECAP_HISTORY_MAX_TURNS {
-                break;
-            }
-        }
-    }
-
-    messages.reverse();
-    if messages.is_empty() {
-        return String::new();
-    }
-    let byte_budget = RECAP_PROMPT_MAX_BYTES.saturating_sub(RECAP_PROMPT_PREFIX.len());
-    let latest = messages
-        .iter()
-        .rposition(|(r, _)| *r == "User")
-        .unwrap_or(messages.len() - 1);
-    // Reserve half the budget for the latest request, then fill from newest to oldest.
-    let latest_user_budget = byte_budget / 2;
-    let (role, content) = &messages[latest];
-    let latest_user = render_recap_message(role, content, latest_user_budget).unwrap_or_default();
-    let mut selected = vec![(latest, latest_user)];
-    let mut remaining = byte_budget.saturating_sub(selected[0].1.len());
-    for (index, (role, content)) in messages.iter().enumerate().rev() {
-        if index == latest || remaining <= 2 {
-            continue;
-        }
-
-        let Some(rendered) = render_recap_message(role, content, remaining - 2) else {
-            continue;
-        };
-        remaining = remaining.saturating_sub(rendered.len() + 2);
-        selected.push((index, rendered));
-    }
-
-    selected.sort_unstable_by_key(|(index, _)| *index);
-    selected
-        .into_iter()
-        .map(|(_, message)| message)
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    summary: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    next_action: Option<String>,
 }
 
 fn recap_prompt(history: &str) -> String {
-    format!("{RECAP_PROMPT_PREFIX}{}", history.trim())
+    RecapPrompt::new(history)
+        .render()
+        .into_text()
+        .unwrap_or_default()
 }
 
 fn recap_output_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "recap": {
+            "summary": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": RECAP_MAX_CHARS,
             },
+            "next_action": {
+                "type": ["string", "null"],
+                "maxLength": RECAP_NEXT_MAX_CHARS,
+            },
         },
-        "required": ["recap"],
+        "required": ["summary", "next_action"],
         "additionalProperties": false,
     })
 }
 
-fn parse_recap(response: &str) -> Option<String> {
-    let recap = serde_json::from_str::<GeneratedRecap>(response).ok()?.recap;
-
-    let recap = recap.trim();
-    if recap.is_empty() {
+fn parse_recap(response: &str) -> Option<GeneratedRecap> {
+    let mut recap = serde_json::from_str::<GeneratedRecap>(response).ok()?;
+    recap.summary = recap.summary.trim().to_string();
+    if recap.summary.is_empty() || recap.summary.chars().count() > RECAP_MAX_CHARS {
         return None;
     }
-
-    Some(recap.chars().take(RECAP_MAX_CHARS).collect())
+    recap.next_action = recap
+        .next_action
+        .map(|action| action.trim().to_string())
+        .filter(|action| !action.is_empty());
+    if recap
+        .next_action
+        .as_ref()
+        .is_some_and(|action| action.chars().count() > RECAP_NEXT_MAX_CHARS)
+    {
+        return None;
+    }
+    Some(recap)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,23 +121,12 @@ impl App {
     }
 
     pub(super) fn schedule_recap_check(&mut self, thread_id: ThreadId, now: Instant) {
-        if let Some(task) = self.recap.scheduled_check.take() {
-            task.abort();
-        }
-
-        if !self.local_settings.tui.auto_recap {
-            return;
-        }
-        let Some(deadline) = self.recap.next_check_deadline() else {
-            return;
-        };
-        let delay = deadline.saturating_duration_since(now);
-        let app_event_tx = self.app_event_tx.clone();
-
-        self.recap.scheduled_check = Some(tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            app_event_tx.send(AppEvent::CheckRecap { thread_id });
-        }));
+        self.thread_views.current_mut().recap.schedule_check(
+            thread_id,
+            now,
+            self.local_settings.tui.auto_recap,
+            &self.app_event_tx,
+        );
     }
 
     pub(super) fn clear_recap_request(&mut self, trigger: RecapTrigger) {
@@ -222,8 +147,9 @@ impl App {
         };
 
         self.transcript_cells.remove(index);
+        self.retain_native_history();
         if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
-            overlay.replace_cells(self.transcript_cells.clone());
+            overlay.replace_cells(self.thread_views.current().transcript_cells.clone());
         }
     }
 
@@ -232,7 +158,7 @@ impl App {
             return;
         }
         match request.trigger {
-            RecapTrigger::Automatic => self.recap.schedule_retry(
+            RecapTrigger::Automatic => self.thread_views.current_mut().recap.schedule_retry(
                 request.thread_id,
                 self.app_event_tx.clone(),
                 request.turn_revision,
@@ -249,10 +175,17 @@ impl App {
         thread_id: ThreadId,
         trigger: RecapTrigger,
     ) {
+        if app_server.thread_params_mode().settings_owner() == ThreadSettingsOwner::Server {
+            if matches!(trigger, RecapTrigger::Manual) {
+                self.chat_widget
+                    .add_error_message(CLOUD_RECAP_UNAVAILABLE_MESSAGE.to_string());
+            }
+            return;
+        }
         if !self.recap_trigger_enabled(trigger) {
             return;
         }
-        if self.recap.in_flight_request.is_some() {
+        if self.recap.has_in_flight_request() {
             if matches!(trigger, RecapTrigger::Manual) {
                 self.chat_widget
                     .add_error_message(MANUAL_RECAP_IN_PROGRESS_MESSAGE.to_string());
@@ -292,6 +225,7 @@ impl App {
             config.cwd.display().to_string()
         };
         let options = TemporaryStructuredThreadOptions {
+            kind: TemporaryThreadKind::Recap,
             model,
             model_provider: config.model_provider_id.clone(),
             cwd,
@@ -299,9 +233,9 @@ impl App {
                 .permissions
                 .active_permission_profile()
                 .map(|profile| profile.id),
-            mcp_server_names: config.mcp_servers.get().keys().cloned().collect(),
         };
-        let event_sender = self.app_event_tx.clone();
+        let backend_id = app_server.backend_id();
+        let event_sender = self.backend_completion_sender(backend_id);
         let task = tokio::spawn(async move {
             let result = start_temporary_thread(&request_handle, options)
                 .await
@@ -309,6 +243,8 @@ impl App {
                 .map_err(|error| error.to_string());
 
             event_sender.send(AppEvent::RecapStarted {
+                backend_id,
+                origin: crate::app_event::OriginRequestHandle(request_handle),
                 thread_id: request.thread_id,
                 request_id: request.request_id,
                 trigger: request.trigger,
@@ -327,6 +263,7 @@ impl App {
     pub(super) fn handle_recap_started(
         &mut self,
         app_server: &AppServerSession,
+        request_handle: codex_app_server_client::AppServerRequestHandle,
         request: RecapRequest,
         history: String,
         result: Result<String, String>,
@@ -357,7 +294,9 @@ impl App {
         };
 
         let trigger_is_eligible = match trigger {
-            RecapTrigger::Automatic => self.recap.should_generate(Instant::now()),
+            RecapTrigger::Automatic => self
+                .recap
+                .should_generate(tokio::time::Instant::now().into_std()),
             RecapTrigger::Manual => true,
         };
 
@@ -381,32 +320,47 @@ impl App {
             if is_current_request {
                 self.clear_recap_request(trigger);
             }
-            let request_handle = app_server.request_handle();
             tokio::spawn(async move {
                 unsubscribe_temporary_thread(&request_handle, temporary_thread_id_text).await;
             });
             return;
         }
 
+        if !self
+            .backend_registry
+            .observe(app_server.backend_id(), temporary_thread_id)
+        {
+            self.clear_recap_request(trigger);
+            tokio::spawn(async move {
+                unsubscribe_temporary_thread(&request_handle, temporary_thread_id.to_string())
+                    .await;
+            });
+            return;
+        }
         let (sender, receiver) = mpsc::unbounded_channel();
-        self.temporary_structured_requests
-            .insert(temporary_thread_id, sender);
+        self.threads
+            .temporary_structured_requests
+            .insert(temporary_thread_id, (TemporaryThreadKind::Recap, sender));
 
-        let request_handle = app_server.request_handle();
-        let event_sender = self.app_event_tx.clone();
+        let backend_id = app_server.backend_id();
+        let event_sender = self.backend_completion_sender(backend_id);
         let task = tokio::spawn(async move {
             let result = run_temporary_structured_turn(
                 request_handle,
-                temporary_thread_id_text,
-                recap_prompt(&history),
-                recap_output_schema(),
-                /*effort*/ None,
+                TemporaryThreadKind::Recap.turn_params(
+                    temporary_thread_id_text,
+                    recap_prompt(&history),
+                    recap_output_schema(),
+                    /*effort*/ None,
+                ),
                 receiver,
+                CancellationToken::new(),
             )
             .await
             .map_err(|error| error.to_string());
 
             event_sender.send(AppEvent::RecapGenerated {
+                backend_id,
                 thread_id,
                 request_id,
                 trigger,
@@ -461,7 +415,7 @@ impl App {
                 };
 
                 self.recap.mark_recapped(completed_turn_count);
-                Some(ThreadRecapHistoryCell::new(recap))
+                Some(ThreadRecapHistoryCell::new(recap.summary).with_next_action(recap.next_action))
             }
             Err(error) => {
                 tracing::warn!(%thread_id, %error, "failed to generate thread recap");
@@ -513,6 +467,55 @@ pub(super) struct RecapState {
 }
 
 impl RecapState {
+    pub(super) fn prepare_for_selection(
+        &mut self,
+        thread_id: ThreadId,
+        progress: RecapProgress,
+        terminal_focused: bool,
+        auto_recap: bool,
+        sender: &AppEventSender,
+    ) {
+        if terminal_focused {
+            self.note_focus_gained();
+        } else {
+            self.note_focus_lost(Instant::now());
+        }
+        let now = Instant::now();
+        self.seed_from_progress(progress, now);
+        self.schedule_check(thread_id, now, auto_recap, sender);
+    }
+
+    fn schedule_check(
+        &mut self,
+        thread_id: ThreadId,
+        now: Instant,
+        auto_recap: bool,
+        sender: &AppEventSender,
+    ) {
+        if let Some(task) = self.scheduled_check.take() {
+            task.abort();
+        }
+
+        if !auto_recap {
+            return;
+        }
+        let Some(deadline) = self.next_check_deadline() else {
+            return;
+        };
+        let delay = deadline.saturating_duration_since(now);
+        let sleep = tokio::time::sleep(delay);
+        let app_event_tx = sender.clone();
+
+        self.scheduled_check = Some(tokio::spawn(async move {
+            sleep.await;
+            app_event_tx.send(AppEvent::CheckRecap { thread_id });
+        }));
+    }
+
+    pub(super) fn has_in_flight_request(&self) -> bool {
+        self.in_flight_request.is_some()
+    }
+
     fn clear_in_flight_request(&mut self) {
         self.in_flight_request_id = None;
         self.in_flight_trigger = None;

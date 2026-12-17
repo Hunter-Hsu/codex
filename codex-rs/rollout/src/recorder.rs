@@ -1,6 +1,7 @@
 //! Persist Codex session rollouts (.jsonl) so sessions can be replayed or inspected later.
 
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fs;
 use std::fs::File;
 use std::io::Error as IoError;
@@ -12,6 +13,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use chrono::SecondsFormat;
 use codex_protocol::RolloutId;
@@ -23,7 +26,6 @@ use codex_protocol::models::BaseInstructions;
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::FormatItem;
-use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -47,8 +49,6 @@ use super::list::ThreadSortKey;
 use super::list::ThreadsPage;
 use super::list::get_threads;
 use super::list::get_threads_in_root;
-use super::list::parse_cursor;
-use super::list::parse_timestamp_uuid_from_filename;
 use super::metadata;
 use super::ordinal::RolloutOrdinalState;
 use super::ordinal::ordinal_state_for_rollout;
@@ -89,6 +89,29 @@ pub struct RolloutRecorder {
     pub(crate) rollout_path: PathBuf,
 }
 
+/// How a paginated rollout records images.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutImageMode {
+    #[default]
+    Inline,
+    BlobReferences,
+}
+
+impl RolloutImageMode {
+    /// Returns whether the writer keeps image bytes in the rollout.
+    pub fn is_inline(&self) -> bool {
+        *self == Self::Inline
+    }
+}
+
+/// A live thread has already checked Git, even if the workspace had no repository.
+#[derive(Clone)]
+pub enum RolloutGitInfo {
+    CollectOnWrite,
+    Captured(Option<ProtocolGitInfo>),
+}
+
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum RolloutRecorderParams {
@@ -103,11 +126,15 @@ pub enum RolloutRecorderParams {
         /// thread ID stable while creating a new immutable rollout file.
         rollout_id_override: Option<RolloutId>,
         forked_from_id: Option<ThreadId>,
+        attached_thread: bool,
         forked_from_ordinal_exclusive: Option<u64>,
         parent_thread_id: Option<ThreadId>,
         source: Box<SessionSource>,
         thread_source: Option<ThreadSource>,
         originator: String,
+        account_scoped: bool,
+        creator_user_id: Option<String>,
+        creator_account_id: Option<String>,
         base_instructions: BaseInstructions,
         dynamic_tools: Vec<DynamicToolSpec>,
         selected_capability_roots: Vec<SelectedCapabilityRoot>,
@@ -116,15 +143,21 @@ pub enum RolloutRecorderParams {
         history_mode: ThreadHistoryMode,
         history_base: Option<HistoryPosition>,
         subagent_history_start_ordinal: Option<u64>,
-        initial_window_id: Option<String>,
+        initial_window_id: Option<codex_protocol::ContextWindowId>,
+        image_mode: RolloutImageMode,
+        git_info: RolloutGitInfo,
     },
     Resume {
         path: PathBuf,
+        image_mode: RolloutImageMode,
     },
 }
 
 enum RolloutCmd {
     AddItems(Vec<RolloutItem>),
+    ReadUnpersistedSessionMeta {
+        ack: oneshot::Sender<Option<SessionMeta>>,
+    },
     Persist {
         ack: oneshot::Sender<std::io::Result<()>>,
     },
@@ -141,23 +174,17 @@ enum RolloutCmd {
 }
 
 /// Observable state for the background rollout writer task.
+#[derive(Default)]
 struct RolloutWriterTask {
     // The task, not just its caller, owns the lock until queued file writes finish.
     _writer_lock: Option<Arc<crate::WriterLockGuard>>,
+    /// Only the recorder that creates the rollout can publish its first metadata line.
+    creation_meta_flushed: Option<AtomicBool>,
     handle: Mutex<Option<JoinHandle<()>>>,
     terminal_failure: Mutex<Option<Arc<IoError>>>,
 }
 
 impl RolloutWriterTask {
-    /// Create task observability state before spawning the writer.
-    fn new(writer_lock: Option<Arc<crate::WriterLockGuard>>) -> Self {
-        Self {
-            _writer_lock: writer_lock,
-            handle: Mutex::new(None),
-            terminal_failure: Mutex::new(None),
-        }
-    }
-
     /// Store the spawned task handle so it remains owned for the lifetime of recorder clones.
     fn set_handle(&self, handle: JoinHandle<()>) {
         let mut guard = self
@@ -191,6 +218,17 @@ fn clone_io_error(err: &IoError) -> IoError {
 }
 
 impl RolloutRecorderParams {
+    pub fn with_attached_thread(mut self, attached_thread: bool) -> Self {
+        if let Self::Create {
+            attached_thread: value,
+            ..
+        } = &mut self
+        {
+            *value = attached_thread;
+        }
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         conversation_id: ThreadId,
@@ -207,11 +245,15 @@ impl RolloutRecorderParams {
             conversation_id,
             rollout_id_override: None,
             forked_from_id,
+            attached_thread: false,
             forked_from_ordinal_exclusive: None,
             parent_thread_id,
             source: Box::new(source),
             thread_source,
             originator,
+            account_scoped: false,
+            creator_user_id: None,
+            creator_account_id: None,
             base_instructions,
             dynamic_tools,
             selected_capability_roots: Vec::new(),
@@ -221,7 +263,40 @@ impl RolloutRecorderParams {
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: None,
+            image_mode: RolloutImageMode::Inline,
+            git_info: RolloutGitInfo::CollectOnWrite,
         }
+    }
+
+    pub fn with_git_info(mut self, git_info: RolloutGitInfo) -> Self {
+        if let Self::Create {
+            git_info: value, ..
+        } = &mut self
+        {
+            *value = git_info;
+        }
+        self
+    }
+
+    /// Record the authenticated identity at thread creation, or preserve it on revert.
+    pub fn with_creator(
+        mut self,
+        user_id: Option<String>,
+        account_id: Option<String>,
+        account_scoped: bool,
+    ) -> Self {
+        if let Self::Create {
+            creator_user_id,
+            creator_account_id,
+            account_scoped: scoped,
+            ..
+        } = &mut self
+        {
+            *scoped = account_scoped;
+            *creator_user_id = user_id;
+            *creator_account_id = account_id;
+        }
+        self
     }
 
     pub fn with_session_id(mut self, session_id: SessionId) -> Self {
@@ -333,7 +408,10 @@ impl RolloutRecorderParams {
         self
     }
 
-    pub fn with_initial_window_id(mut self, initial_window_id: String) -> Self {
+    pub fn with_initial_window_id(
+        mut self,
+        initial_window_id: codex_protocol::ContextWindowId,
+    ) -> Self {
         if let Self::Create {
             initial_window_id: window_id,
             ..
@@ -345,7 +423,18 @@ impl RolloutRecorderParams {
     }
 
     pub fn resume(path: PathBuf) -> Self {
-        Self::Resume { path }
+        Self::Resume {
+            path,
+            image_mode: RolloutImageMode::Inline,
+        }
+    }
+
+    /// Selects how to write images in paginated rollouts.
+    pub fn with_image_mode(mut self, mode: RolloutImageMode) -> Self {
+        match &mut self {
+            Self::Create { image_mode, .. } | Self::Resume { image_mode, .. } => *image_mode = mode,
+        }
+        self
     }
 }
 
@@ -376,6 +465,7 @@ impl RolloutRecorder {
         cwd_filters: Option<&[PathBuf]>,
         default_provider: &str,
         search_term: Option<&str>,
+        include_attached_threads: bool,
     ) -> std::io::Result<ThreadsPage> {
         Self::list_threads_with_db_fallback(
             state_db_ctx,
@@ -391,6 +481,7 @@ impl RolloutRecorder {
             ThreadListArchiveFilter::Active,
             ThreadListRepairMode::ScanAndRepair,
             search_term,
+            include_attached_threads,
         )
         .await
     }
@@ -423,6 +514,7 @@ impl RolloutRecorder {
             ThreadListArchiveFilter::Active,
             ThreadListRepairMode::StateDbOnly,
             search_term,
+            /*include_attached_threads*/ false,
         )
         .await
     }
@@ -441,6 +533,7 @@ impl RolloutRecorder {
         cwd_filters: Option<&[PathBuf]>,
         default_provider: &str,
         search_term: Option<&str>,
+        include_attached_threads: bool,
     ) -> std::io::Result<ThreadsPage> {
         Self::list_threads_with_db_fallback(
             state_db_ctx,
@@ -456,38 +549,7 @@ impl RolloutRecorder {
             ThreadListArchiveFilter::Archived,
             ThreadListRepairMode::ScanAndRepair,
             search_term,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn list_archived_threads_from_state_db(
-        state_db_ctx: Option<StateDbHandle>,
-        config: &impl RolloutConfigView,
-        page_size: usize,
-        cursor: Option<&Cursor>,
-        sort_key: ThreadSortKey,
-        sort_direction: SortDirection,
-        allowed_sources: &[SessionSource],
-        model_providers: Option<&[String]>,
-        cwd_filters: Option<&[PathBuf]>,
-        default_provider: &str,
-        search_term: Option<&str>,
-    ) -> std::io::Result<ThreadsPage> {
-        Self::list_threads_with_db_fallback(
-            state_db_ctx,
-            config,
-            page_size,
-            cursor,
-            sort_key,
-            sort_direction,
-            allowed_sources,
-            model_providers,
-            cwd_filters,
-            default_provider,
-            ThreadListArchiveFilter::Archived,
-            ThreadListRepairMode::StateDbOnly,
-            search_term,
+            include_attached_threads,
         )
         .await
     }
@@ -507,6 +569,7 @@ impl RolloutRecorder {
         archive_filter: ThreadListArchiveFilter,
         repair_mode: ThreadListRepairMode,
         search_term: Option<&str>,
+        include_attached_threads: bool,
     ) -> std::io::Result<ThreadsPage> {
         let codex_home = config.codex_home();
         let sqlite = config.sqlite_config();
@@ -514,12 +577,10 @@ impl RolloutRecorder {
             ThreadListArchiveFilter::Active => false,
             ThreadListArchiveFilter::Archived => true,
         };
-        if cwd_filters.is_some_and(<[std::path::PathBuf]>::is_empty) {
-            return Ok(ThreadsPage::default());
-        }
-
+        let relation_filter =
+            include_attached_threads.then_some(codex_state::ThreadRelationFilter::IncludeAttached);
         if matches!(repair_mode, ThreadListRepairMode::StateDbOnly) {
-            return Ok(state_db::list_threads_db(
+            return state_db::list_threads_db(
                 state_db_ctx.as_deref(),
                 sqlite,
                 page_size,
@@ -529,7 +590,8 @@ impl RolloutRecorder {
                 allowed_sources,
                 model_providers,
                 cwd_filters,
-                /*relation_filter*/ None,
+                /*included_thread_ids*/ None,
+                relation_filter,
                 archived,
                 /*section*/ None,
                 /*project_id*/ None,
@@ -537,7 +599,10 @@ impl RolloutRecorder {
             )
             .await
             .map(Into::into)
-            .unwrap_or_default());
+            .ok_or_else(|| std::io::Error::other("failed to list threads from state database"));
+        }
+        if cwd_filters.is_some_and(<[std::path::PathBuf]>::is_empty) {
+            return Ok(ThreadsPage::default());
         }
 
         let listing_has_metadata_filters = !allowed_sources.is_empty()
@@ -547,18 +612,32 @@ impl RolloutRecorder {
         // Filesystem-first listing intentionally overfetches so we can repair stale/missing
         // SQLite rows before returning the scan page for filtered listings or the DB page for
         // unfiltered listings.
+        let file_config = ThreadListConfig {
+            allowed_sources,
+            model_providers,
+            cwd_filters,
+            default_provider,
+            layout: if archived {
+                ThreadListLayout::Flat
+            } else {
+                ThreadListLayout::NestedByDate
+            },
+            include_attached_threads,
+        };
         let fs_page = match sort_direction {
             SortDirection::Asc => {
+                // SQLite needs one extra indexed row to produce a recency cursor.
+                let scan_size = if sort_key == ThreadSortKey::RecencyAt && state_db_ctx.is_some() {
+                    page_size.saturating_add(1)
+                } else {
+                    page_size
+                };
                 list_threads_from_files_asc(
                     codex_home,
-                    page_size,
+                    scan_size,
                     cursor,
                     sort_key,
-                    allowed_sources,
-                    model_providers,
-                    cwd_filters,
-                    default_provider,
-                    archived,
+                    file_config,
                     search_term,
                 )
                 .await?
@@ -569,18 +648,14 @@ impl RolloutRecorder {
                     page_size.saturating_mul(2),
                     cursor,
                     sort_key,
-                    allowed_sources,
-                    model_providers,
-                    cwd_filters,
-                    default_provider,
-                    archived,
+                    file_config,
                     search_term,
                 )
                 .await?
             }
         };
 
-        if state_db_ctx.is_none() {
+        let Some(state_db) = state_db_ctx.as_deref() else {
             // Keep legacy behavior when SQLite is unavailable: return filesystem results
             // at the requested page size.
             codex_state::record_fallback(
@@ -594,7 +669,7 @@ impl RolloutRecorder {
                 page_size,
                 sort_key,
             ));
-        }
+        };
 
         // For metadata-filtered listings the filesystem page is the page we return. Track those
         // IDs so the later DB page only triggers full reconciliation for DB-only hits.
@@ -609,14 +684,12 @@ impl RolloutRecorder {
         // enough there. Search can depend on full title metadata, so keep full reconciliation.
         for item in &fs_page.items {
             if search_term.is_some() {
-                state_db::reconcile_rollout(
-                    state_db_ctx.as_deref(),
+                state_db::reconcile_rollout_from_disk(
+                    state_db,
                     item.path.as_path(),
                     default_provider,
-                    /*builder*/ None,
-                    &[],
                     Some(archived),
-                    /*new_thread_memory_mode*/ None,
+                    Some(codex_home),
                 )
                 .await;
             } else {
@@ -640,7 +713,8 @@ impl RolloutRecorder {
             allowed_sources,
             model_providers,
             cwd_filters,
-            /*relation_filter*/ None,
+            /*included_thread_ids*/ None,
+            relation_filter,
             archived,
             /*section*/ None,
             /*project_id*/ None,
@@ -671,7 +745,8 @@ impl RolloutRecorder {
                     allowed_sources,
                     model_providers,
                     cwd_filters,
-                    /*relation_filter*/ None,
+                    /*included_thread_ids*/ None,
+                    relation_filter,
                     archived,
                     /*section*/ None,
                     /*project_id*/ None,
@@ -713,7 +788,8 @@ impl RolloutRecorder {
                         allowed_sources,
                         model_providers,
                         cwd_filters,
-                        /*relation_filter*/ None,
+                        /*included_thread_ids*/ None,
+                        relation_filter,
                         archived,
                         /*section*/ None,
                         /*project_id*/ None,
@@ -794,6 +870,7 @@ impl RolloutRecorder {
                     allowed_sources,
                     model_providers,
                     cwd_filter.as_ref().map(std::slice::from_ref),
+                    /*included_thread_ids*/ None,
                     /*relation_filter*/ None,
                     /*archived*/ false,
                     /*section*/ None,
@@ -876,19 +953,21 @@ impl RolloutRecorder {
         params: RolloutRecorderParams,
         writer_lock: Option<Arc<crate::WriterLockGuard>>,
     ) -> std::io::Result<Self> {
-        // Clone the cwd for the spawned task to collect git info asynchronously.
-        let cwd = config.cwd().to_path_buf();
-        let state = match params {
+        let mut state = match params {
             RolloutRecorderParams::Create {
                 session_id,
                 conversation_id,
                 rollout_id_override,
                 forked_from_id,
+                attached_thread,
                 forked_from_ordinal_exclusive,
                 parent_thread_id,
                 source,
                 thread_source,
                 originator,
+                account_scoped,
+                creator_user_id,
+                creator_account_id,
                 base_instructions,
                 dynamic_tools,
                 selected_capability_roots,
@@ -898,9 +977,9 @@ impl RolloutRecorder {
                 history_base,
                 subagent_history_start_ordinal,
                 initial_window_id,
+                image_mode,
+                git_info,
             } => {
-                let ordinal_state =
-                    RolloutOrdinalState::for_new_rollout(history_mode, history_base);
                 let (path, started_at) =
                     precompute_new_rollout_path(config, conversation_id, rollout_id_override)?;
 
@@ -916,13 +995,17 @@ impl RolloutRecorder {
                     session_id,
                     id: conversation_id,
                     forked_from_id,
+                    attached_thread,
                     forked_from_ordinal_exclusive: forked_from_ordinal_exclusive
                         .filter(|_| forked_from_id.is_some()),
                     parent_thread_id,
                     timestamp,
-                    cwd: cwd.clone(),
+                    cwd: config.cwd().to_path_buf(),
                     runtime_workspace_roots,
                     originator,
+                    account_scoped,
+                    creator_user_id,
+                    creator_account_id,
                     cli_version: env!("CARGO_PKG_VERSION").to_string(),
                     agent_nickname: source.get_nickname(),
                     agent_role: source.get_agent_role(),
@@ -945,33 +1028,52 @@ impl RolloutRecorder {
                     context_window: initial_window_id.map(SessionContextWindow::new),
                 };
 
-                RolloutWriterState {
-                    writer: None,
-                    deferred_creation: true,
-                    pending_items: Vec::new(),
-                    meta: Some(session_meta),
-                    cwd: cwd.clone(),
-                    rollout_path: path,
-                    ordinal_state,
-                    last_logged_error: None,
-                }
+                let image_owner = (image_mode == RolloutImageMode::BlobReferences
+                    && history_mode == ThreadHistoryMode::Paginated)
+                    .then_some(crate::RolloutImageOwner::new(session_id, conversation_id));
+                RolloutWriterState::deferred(
+                    path,
+                    session_meta,
+                    git_info,
+                    writer_lock,
+                    config,
+                    image_owner,
+                )
             }
-            RolloutRecorderParams::Resume { path } => {
+            RolloutRecorderParams::Resume { path, image_mode } => {
                 let (path, file, ordinal_state) =
                     open_rollout_for_append(path.as_path(), writer_lock.clone()).await?;
+                let image_owner = if image_mode == RolloutImageMode::BlobReferences
+                    && matches!(ordinal_state, RolloutOrdinalState::Paginated { .. })
+                {
+                    Some(rollout_image_owner(path.as_path()).await?)
+                } else {
+                    None
+                };
                 RolloutWriterState {
+                    writer_task: Arc::new(RolloutWriterTask {
+                        _writer_lock: writer_lock,
+                        ..Default::default()
+                    }),
                     writer: Some(JsonlWriter { file }),
                     deferred_creation: false,
-                    pending_items: Vec::new(),
+                    pending_items: VecDeque::new(),
+                    realtime_sync_pending: false,
+                    #[cfg(unix)]
+                    directories_to_sync: rollout_directories_to_sync(&path)?,
                     meta: None,
-                    cwd: cwd.clone(),
+                    codex_home: config.codex_home().to_path_buf(),
                     rollout_path: path,
                     ordinal_state,
+                    image_owner,
+                    sqlite: config.sqlite_config().clone(),
+                    image_db: tokio::sync::OnceCell::new(),
                     last_logged_error: None,
                 }
             }
         };
         let rollout_path = state.rollout_path.clone();
+        let writer_task = Arc::clone(&state.writer_task);
 
         // A reasonably-sized bounded channel. If the buffer fills up the send
         // future will yield, which is fine – we only need to ensure we do not
@@ -980,21 +1082,18 @@ impl RolloutRecorder {
         // Spawn a Tokio task that owns the file handle and performs async
         // writes. Using `tokio::fs::File` keeps everything on the async I/O
         // driver instead of blocking the runtime.
-        let writer_task = Arc::new(RolloutWriterTask::new(writer_lock));
-        let writer_task_for_spawn = Arc::clone(&writer_task);
-        let rollout_path_for_spawn = rollout_path.clone();
         let handle = tokio::task::spawn(async move {
-            let result = rollout_writer(state, rx).await;
+            let result = rollout_writer(&mut state, rx).await;
             if let Err(err) = result {
                 // This is the terminal background-task failure path. Normal I/O failures stay inside
                 // `rollout_writer`, are reported through command acks, and leave items buffered for retry.
                 error!(
                     "rollout writer task failed for {}: {err}; error_kind={:?}; raw_os_error={:?}",
-                    rollout_path_for_spawn.display(),
+                    state.rollout_path.display(),
                     err.kind(),
                     err.raw_os_error()
                 );
-                writer_task_for_spawn.mark_failed(&err);
+                state.writer_task.mark_failed(&err);
             }
         });
         writer_task.set_handle(handle);
@@ -1008,6 +1107,32 @@ impl RolloutRecorder {
 
     pub fn rollout_path(&self) -> &Path {
         self.rollout_path.as_path()
+    }
+
+    /// Whether this recorder created the rollout and flushed its first metadata line.
+    pub fn has_flushed_creation_meta(&self) -> bool {
+        self.writer_task
+            .creation_meta_flushed
+            .as_ref()
+            .is_some_and(|flushed| flushed.load(Ordering::Acquire))
+    }
+
+    /// Reads the creation metadata while this writer still defers its rollout file.
+    ///
+    /// The writer orders this read with persistence. Resumed or already materialized rollouts
+    /// return `None`, so callers must keep using their durable metadata.
+    pub async fn unpersisted_session_meta(&self) -> std::io::Result<Option<SessionMeta>> {
+        // File creation precedes the first flushed line. Only bypass the writer once
+        // readers can access that line without queuing behind later transcript writes.
+        if self.writer_task.creation_meta_flushed.is_none() || self.has_flushed_creation_meta() {
+            return Ok(None);
+        }
+        let (ack, result) = oneshot::channel();
+        self.tx
+            .send(RolloutCmd::ReadUnpersistedSessionMeta { ack })
+            .await
+            .map_err(IoError::other)?;
+        result.await.map_err(IoError::other)
     }
 
     pub async fn record_canonical_items(&self, items: &[RolloutItem]) -> std::io::Result<()> {
@@ -1066,69 +1191,101 @@ impl RolloutRecorder {
         })?
     }
 
+    /// Read all caller-visible items, restoring images after the blocking scan ends.
     pub async fn load_rollout_items(
         path: &Path,
     ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
+        let (mut items, thread_id, errors) = Self::load_stored_items(path).await?;
+        Self::hydrate_recorded_images(path, &mut items).await?;
+        Ok((items, thread_id, errors))
+    }
+
+    /// Restore selected records after their byte ranges have been read from this rollout.
+    pub async fn hydrate_recorded_images(
+        path: &Path,
+        items: &mut [RolloutItem],
+    ) -> std::io::Result<()> {
+        let images = crate::rollout_image_references(items);
+        if images.is_empty() {
+            return Ok(());
+        }
+        let path = path.to_path_buf();
+        let canonical = tokio::task::spawn_blocking(move || canonical_rollout_path(&path))
+            .await
+            .map_err(IoError::other)??;
+        let owner = rollout_image_owner(&canonical).await?;
+        let unavailable =
+            crate::images::restore_fields(source_home_for_path(&canonical), owner, images).await?;
+        unavailable.replace_in_rollout(items);
+        Ok(())
+    }
+
+    pub(crate) async fn load_stored_items(
+        path: &Path,
+    ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
         trace!("Resuming rollout from {path:?}");
-        let mut items: Vec<RolloutItem> = Vec::new();
-        let mut thread_id: Option<ThreadId> = None;
-        let mut parse_errors = 0usize;
-        let mut reader = compression::open_rollout_line_reader(path).await?;
-        let mut saw_non_empty_line = false;
-        while let Some(line) = reader.next_line().await? {
-            if line.trim().is_empty() {
-                continue;
-            }
-            saw_non_empty_line = true;
-            let mut value: Value = match serde_json::from_str(&line) {
-                Ok(value) => value,
-                Err(e) => {
-                    warn!("failed to parse line as JSON: {line:?}, error: {e}");
-                    parse_errors = parse_errors.saturating_add(1);
+        compression::read_rollout_lines(path, |reader| {
+            let mut items: Vec<RolloutItem> = Vec::new();
+            let mut thread_id: Option<ThreadId> = None;
+            let mut parse_errors = 0usize;
+            let mut saw_non_empty_line = false;
+            for line in reader {
+                let line = line?;
+                if line.trim().is_empty() {
                     continue;
                 }
-            };
-            if strip_legacy_ghost_snapshot_rollout_line(&mut value) {
-                trace!("skipping legacy ghost_snapshot rollout line");
-                continue;
-            }
-            if thread_id.is_none() {
-                // The first SessionMeta belongs to this rollout. Later SessionMeta lines
-                // can be copied from fork history, so only validate unknown history modes
-                // before we have parsed the rollout's own SessionMeta.
-                reject_unknown_thread_history_mode(&value)?;
-            }
-
-            let rollout_line = match crate::decode_rollout_line(value) {
-                Ok(rollout_line) => rollout_line,
-                Err(e) => {
-                    trace!("failed to parse rollout line: {e}");
-                    parse_errors = parse_errors.saturating_add(1);
+                saw_non_empty_line = true;
+                let mut value: Value = match serde_json::from_str(&line) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        warn!("failed to parse line as JSON: {line:?}, error: {e}");
+                        parse_errors = parse_errors.saturating_add(1);
+                        continue;
+                    }
+                };
+                if strip_legacy_ghost_snapshot_rollout_line(&mut value) {
+                    trace!("skipping legacy ghost_snapshot rollout line");
                     continue;
                 }
-            };
+                if thread_id.is_none() {
+                    // The first SessionMeta belongs to this rollout. Later SessionMeta lines
+                    // can be copied from fork history, so only validate unknown history modes
+                    // before we have parsed the rollout's own SessionMeta.
+                    reject_unknown_thread_history_mode(&value)?;
+                }
 
-            let item = rollout_line.item;
-            // Use the FIRST SessionMeta encountered in the file as the canonical
-            // thread id and main session information. Keep all items intact.
-            if thread_id.is_none()
-                && let RolloutItem::SessionMeta(session_meta_line) = &item
-            {
-                thread_id = Some(session_meta_line.meta.id);
+                let rollout_line = match crate::decode_rollout_line(value) {
+                    Ok(rollout_line) => rollout_line,
+                    Err(e) => {
+                        trace!("failed to parse rollout line: {e}");
+                        parse_errors = parse_errors.saturating_add(1);
+                        continue;
+                    }
+                };
+
+                let item = rollout_line.item;
+                // Use the FIRST SessionMeta encountered in the file as the canonical
+                // thread id and main session information. Keep all items intact.
+                if thread_id.is_none()
+                    && let RolloutItem::SessionMeta(session_meta_line) = &item
+                {
+                    thread_id = Some(session_meta_line.meta.id);
+                }
+                items.push(item);
             }
-            items.push(item);
-        }
-        if !saw_non_empty_line {
-            return Err(IoError::other("empty session file"));
-        }
+            if !saw_non_empty_line {
+                return Err(IoError::other("empty session file"));
+            }
 
-        tracing::debug!(
-            "Resumed rollout with {} items, thread ID: {:?}, parse errors: {}",
-            items.len(),
-            thread_id,
-            parse_errors,
-        );
-        Ok((items, thread_id, parse_errors))
+            tracing::debug!(
+                "Resumed rollout with {} items, thread ID: {:?}, parse errors: {}",
+                items.len(),
+                thread_id,
+                parse_errors,
+            );
+            Ok((items, thread_id, parse_errors))
+        })
+        .await
     }
 
     pub async fn get_rollout_history(path: &Path) -> std::io::Result<InitialHistory> {
@@ -1142,6 +1299,7 @@ impl RolloutRecorder {
 
         info!("Resumed rollout successfully from {path:?}");
         Ok(InitialHistory::Resumed(ResumedHistory {
+            history_revision: None,
             conversation_id,
             history: Arc::new(items),
             rollout_path: Some(compression::plain_rollout_path(path)),
@@ -1196,6 +1354,106 @@ impl RolloutRecorder {
         }
         Ok(())
     }
+}
+
+/// Returns the image owner recorded in a rollout's canonical session header.
+///
+/// Copied fork history can contain additional session metadata, so the first physical session
+/// header identifies the session and thread that own the rollout's images.
+pub async fn rollout_image_owner(path: &Path) -> std::io::Result<crate::RolloutImageOwner> {
+    let session_meta = crate::read_session_meta_line(path).await?.meta;
+    Ok(crate::RolloutImageOwner::new(
+        session_meta.session_id,
+        session_meta.id,
+    ))
+}
+
+/// Resolves a rollout path and the Codex home that holds its image database.
+///
+/// Rollouts must live under the configured home's session roots or under another home's canonical
+/// dated session/archive roots. Arbitrary local and external paths cannot establish image ownership.
+pub async fn rollout_image_home(
+    codex_home: &Path,
+    rollout_path: &Path,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    let home = codex_home.to_path_buf();
+    let path = rollout_path.to_path_buf();
+    tokio::task::spawn_blocking(move || rollout_image_home_blocking(&home, &path))
+        .await
+        .map_err(IoError::other)?
+}
+
+fn source_home_for_path(canonical_path: &Path) -> Option<&Path> {
+    let mut directory = canonical_path.parent()?;
+    if directory.ends_with(ARCHIVED_SESSIONS_SUBDIR) {
+        return directory.parent();
+    }
+    // Only sessions/YYYY/MM/DD identifies a home outside the configured roots.
+    for width in [2, 2, 4] {
+        let name = directory.file_name()?.as_encoded_bytes();
+        if name.len() != width || !name.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        directory = directory.parent()?;
+    }
+    if !directory.ends_with(SESSIONS_SUBDIR) {
+        return None;
+    }
+    directory.parent()
+}
+
+fn canonical_rollout_path(path: &Path) -> std::io::Result<PathBuf> {
+    // Only canonical rollout names identify interchangeable plain and compressed files.
+    if crate::rollout_id_from_path(path).is_none() {
+        if !fs::metadata(path)?.is_file() {
+            return Err(IoError::from(std::io::ErrorKind::NotFound));
+        }
+        return fs::canonicalize(path);
+    }
+    let resolve = || {
+        let (physical, _) = compression::existing_rollout_with_metadata_sync(path)
+            .ok_or_else(|| IoError::from(std::io::ErrorKind::NotFound))?;
+        fs::canonicalize(physical)
+    };
+    // Compression can replace the selected sibling between metadata and canonicalization.
+    match resolve() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => resolve(),
+        result => result,
+    }
+}
+
+fn rollout_image_home_blocking(
+    codex_home: &Path,
+    rollout_path: &Path,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    let canonical_path = canonical_rollout_path(rollout_path)?;
+    let canonical_home = std::fs::canonicalize(codex_home)?;
+    let source_home = source_home_for_path(&canonical_path).map(Path::to_path_buf);
+    for root in [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR] {
+        match std::fs::canonicalize(canonical_home.join(root)) {
+            Ok(root) if canonical_path.starts_with(&root) => {
+                // A configured root may link to another home's sessions. Both homes must
+                // resolve that rollout to the same database. Other symlink targets still
+                // use the configured home because they have no physical session layout.
+                let home = source_home
+                    .filter(|home| root.parent() == Some(home.as_path()))
+                    .unwrap_or(canonical_home);
+                return Ok((canonical_path, home));
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+
+    let source_home = source_home
+        .filter(|_| !canonical_path.starts_with(&canonical_home))
+        .ok_or_else(|| {
+            IoError::new(
+                std::io::ErrorKind::InvalidData,
+                "rollout is outside a recognized session directory",
+            )
+        })?;
+    Ok((canonical_path, source_home))
 }
 
 pub(crate) fn reject_unknown_thread_history_mode(value: &Value) -> std::io::Result<()> {
@@ -1285,20 +1543,10 @@ fn truncate_fs_page(
         return page;
     }
     page.items.truncate(page_size);
-    page.next_cursor = page.items.last().and_then(|item| {
-        let file_name = item.path.file_name()?.to_str()?;
-        let (created_at, _id) = parse_timestamp_uuid_from_filename(file_name)?;
-        let cursor_token = match sort_key {
-            ThreadSortKey::CreatedAt => created_at.format(&Rfc3339).ok()?,
-            ThreadSortKey::UpdatedAt => item.updated_at.as_deref()?.to_string(),
-            ThreadSortKey::RecencyAt => item
-                .recency_at
-                .as_deref()
-                .or(item.updated_at.as_deref())?
-                .to_string(),
-        };
-        parse_cursor(cursor_token.as_str())
-    });
+    page.next_cursor = page
+        .items
+        .last()
+        .and_then(|item| item.filesystem_cursor(sort_key));
     page
 }
 
@@ -1309,8 +1557,8 @@ fn page_from_filesystem_scan(
     sort_key: ThreadSortKey,
 ) -> ThreadsPage {
     match sort_direction {
-        SortDirection::Asc => page,
-        SortDirection::Desc => truncate_fs_page(page, page_size, sort_key),
+        SortDirection::Asc if sort_key != ThreadSortKey::RecencyAt => page,
+        SortDirection::Asc | SortDirection::Desc => truncate_fs_page(page, page_size, sort_key),
     }
 }
 
@@ -1361,6 +1609,7 @@ fn fill_missing_thread_item_metadata(item: &mut ThreadItem, state_item: ThreadIt
         git_origin_url,
         source,
         history_mode: _,
+        attached_to_thread_id,
         parent_thread_id,
         agent_nickname,
         agent_role,
@@ -1377,11 +1626,19 @@ fn fill_missing_thread_item_metadata(item: &mut ThreadItem, state_item: ThreadIt
         item.originator = originator;
     }
 
+    // A paginated fork's rollout starts with its own first turn. SQLite can hold a
+    // distinct preview inherited from the parent before that turn was written.
+    if item.preview.is_none()
+        || (item.history_mode == ThreadHistoryMode::Paginated
+            && preview
+                .as_deref()
+                .is_some_and(|preview| !preview.is_empty())
+            && preview != first_user_message)
+    {
+        item.preview = preview;
+    }
     if item.first_user_message.is_none() {
         item.first_user_message = first_user_message;
-    }
-    if item.preview.is_none() {
-        item.preview = preview;
     }
     item.section = section;
     item.project_id = project_id;
@@ -1403,6 +1660,7 @@ fn fill_missing_thread_item_metadata(item: &mut ThreadItem, state_item: ThreadIt
     if item.source.is_none() {
         item.source = source;
     }
+    item.attached_to_thread_id = item.attached_to_thread_id.or(attached_to_thread_id);
     if item.parent_thread_id.is_none() {
         item.parent_thread_id = parent_thread_id;
     }
@@ -1429,17 +1687,12 @@ fn fill_missing_thread_item_metadata(item: &mut ThreadItem, state_item: ThreadIt
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn list_threads_from_files_desc(
     codex_home: &Path,
     page_size: usize,
     cursor: Option<&Cursor>,
     sort_key: ThreadSortKey,
-    allowed_sources: &[SessionSource],
-    model_providers: Option<&[String]>,
-    cwd_filters: Option<&[PathBuf]>,
-    default_provider: &str,
-    archived: bool,
+    config: ThreadListConfig<'_>,
     search_term: Option<&str>,
 ) -> std::io::Result<ThreadsPage> {
     if let Some(search_term) = search_term {
@@ -1455,11 +1708,7 @@ async fn list_threads_from_files_desc(
                 scan_page_size,
                 page_cursor.as_ref(),
                 sort_key,
-                allowed_sources,
-                model_providers,
-                cwd_filters,
-                default_provider,
-                archived,
+                config,
             )
             .await?;
             scanned_files = scanned_files.saturating_add(page.num_scanned_files);
@@ -1479,7 +1728,7 @@ async fn list_threads_from_files_desc(
         let next_cursor = if more_matches_available {
             matching_items
                 .last()
-                .and_then(|item| cursor_from_thread_item(item, sort_key))
+                .and_then(|item| item.filesystem_cursor(sort_key))
         } else {
             None
         };
@@ -1492,74 +1741,29 @@ async fn list_threads_from_files_desc(
         });
     }
 
-    list_threads_from_files_desc_unfiltered(
-        codex_home,
-        page_size,
-        cursor,
-        sort_key,
-        allowed_sources,
-        model_providers,
-        cwd_filters,
-        default_provider,
-        archived,
-    )
-    .await
+    list_threads_from_files_desc_unfiltered(codex_home, page_size, cursor, sort_key, config).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn list_threads_from_files_desc_unfiltered(
     codex_home: &Path,
     page_size: usize,
     cursor: Option<&Cursor>,
     sort_key: ThreadSortKey,
-    allowed_sources: &[SessionSource],
-    model_providers: Option<&[String]>,
-    cwd_filters: Option<&[PathBuf]>,
-    default_provider: &str,
-    archived: bool,
+    config: ThreadListConfig<'_>,
 ) -> std::io::Result<ThreadsPage> {
-    if archived {
-        let root = codex_home.join(ARCHIVED_SESSIONS_SUBDIR);
-        get_threads_in_root(
-            root,
-            page_size,
-            cursor,
-            sort_key,
-            ThreadListConfig {
-                allowed_sources,
-                model_providers,
-                cwd_filters,
-                default_provider,
-                layout: ThreadListLayout::Flat,
-            },
-        )
-        .await
-    } else {
-        get_threads(
-            codex_home,
-            page_size,
-            cursor,
-            sort_key,
-            allowed_sources,
-            model_providers,
-            cwd_filters,
-            default_provider,
-        )
-        .await
-    }
+    let root = codex_home.join(match config.layout {
+        ThreadListLayout::Flat => ARCHIVED_SESSIONS_SUBDIR,
+        ThreadListLayout::NestedByDate => SESSIONS_SUBDIR,
+    });
+    get_threads_in_root(root, page_size, cursor, sort_key, config).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn list_threads_from_files_asc(
     codex_home: &Path,
     page_size: usize,
     cursor: Option<&Cursor>,
     sort_key: ThreadSortKey,
-    allowed_sources: &[SessionSource],
-    model_providers: Option<&[String]>,
-    cwd_filters: Option<&[PathBuf]>,
-    default_provider: &str,
-    archived: bool,
+    config: ThreadListConfig<'_>,
     search_term: Option<&str>,
 ) -> std::io::Result<ThreadsPage> {
     let mut all_items = Vec::new();
@@ -1573,11 +1777,7 @@ async fn list_threads_from_files_asc(
             scan_page_size,
             page_cursor.as_ref(),
             sort_key,
-            allowed_sources,
-            model_providers,
-            cwd_filters,
-            default_provider,
-            archived,
+            config,
             /*search_term*/ None,
         )
         .await?;
@@ -1594,7 +1794,7 @@ async fn list_threads_from_files_asc(
 
     let mut keyed_items = all_items
         .into_iter()
-        .filter_map(|item| thread_item_sort_key(&item, sort_key).map(|key| (key, item)))
+        .filter_map(|item| item.filesystem_sort_key(sort_key).map(|key| (key, item)))
         .collect::<Vec<_>>();
     keyed_items.sort_by_key(|(key, _)| *key);
     let mut all_items = keyed_items
@@ -1610,12 +1810,11 @@ async fn list_threads_from_files_asc(
                 .and_then(|id| uuid::Uuid::parse_str(&id.to_string()).ok()),
         );
         all_items.retain(|item| {
-            thread_item_sort_key(item, sort_key).is_some_and(|key| match anchor.1 {
-                Some(anchor_id) if sort_key == ThreadSortKey::RecencyAt => {
-                    key > (anchor.0, anchor_id)
-                }
-                _ => key.0 > anchor.0,
-            })
+            item.filesystem_sort_key(sort_key)
+                .is_some_and(|key| match anchor.1 {
+                    Some(anchor_id) => key > (anchor.0, anchor_id),
+                    _ => key.0 > anchor.0,
+                })
         });
     }
 
@@ -1624,7 +1823,7 @@ async fn list_threads_from_files_asc(
     let next_cursor = if more_matches_available {
         all_items
             .last()
-            .and_then(|item| cursor_from_thread_item(item, sort_key))
+            .and_then(|item| item.filesystem_cursor(sort_key))
     } else {
         None
     };
@@ -1662,41 +1861,6 @@ async fn filter_thread_items_by_search_term(
     Ok(())
 }
 
-fn thread_item_sort_key(
-    item: &ThreadItem,
-    sort_key: ThreadSortKey,
-) -> Option<(OffsetDateTime, uuid::Uuid)> {
-    let file_name = item.path.file_name()?.to_str()?;
-    let (created_at, id) = parse_timestamp_uuid_from_filename(file_name)?;
-    let timestamp = match sort_key {
-        ThreadSortKey::CreatedAt => created_at,
-        ThreadSortKey::UpdatedAt => {
-            let updated_at = item.updated_at.as_deref().or(item.created_at.as_deref())?;
-            OffsetDateTime::parse(updated_at, &Rfc3339).ok()?
-        }
-        ThreadSortKey::RecencyAt => {
-            let recency_at = item
-                .recency_at
-                .as_deref()
-                .or(item.updated_at.as_deref())
-                .or(item.created_at.as_deref())?;
-            OffsetDateTime::parse(recency_at, &Rfc3339).ok()?
-        }
-    };
-    Some((timestamp, id))
-}
-
-fn cursor_from_thread_item(item: &ThreadItem, sort_key: ThreadSortKey) -> Option<Cursor> {
-    let (timestamp, id) = thread_item_sort_key(item, sort_key)?;
-    match sort_key {
-        ThreadSortKey::RecencyAt => Some(Cursor::with_thread_id(
-            timestamp,
-            ThreadId::from_string(&id.to_string()).ok()?,
-        )),
-        ThreadSortKey::CreatedAt | ThreadSortKey::UpdatedAt => Some(Cursor::new(timestamp)),
-    }
-}
-
 fn precompute_new_rollout_path(
     config: &impl RolloutConfigView,
     thread_id: ThreadId,
@@ -1721,6 +1885,21 @@ fn precompute_new_rollout_path(
     Ok((path, timestamp))
 }
 
+#[cfg(unix)]
+fn rollout_directories_to_sync(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    // Creating the file changes its parent. Creating a date directory changes its parent too.
+    let mut directories = Vec::new();
+    if let Some(parent) = path.parent() {
+        for directory in parent.ancestors() {
+            directories.push(directory.to_owned());
+            if directory.try_exists()? {
+                break;
+            }
+        }
+    }
+    Ok(directories)
+}
+
 fn open_log_file(path: &Path) -> std::io::Result<File> {
     let refresh_modified_time = !compression::plain_rollout_path(path).try_exists()?;
     let path = compression::materialize_rollout_for_append_blocking(path)?;
@@ -1735,12 +1914,22 @@ fn open_log_file(path: &Path) -> std::io::Result<File> {
         .read(true)
         .append(true)
         .create(true)
-        .open(path)?;
+        .open(&path)?;
     if refresh_modified_time {
-        file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))?;
+        refresh_rollout_modified_time(&file)?;
     }
     ensure_rollout_is_newline_terminated(&mut file)?;
     Ok(file)
+}
+
+fn refresh_rollout_modified_time(file: &File) -> std::io::Result<()> {
+    match file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now())) {
+        Ok(()) => Ok(()),
+        // A preserved ACL can permit appending while denying explicit timestamp changes.
+        // The append itself will update mtime, so this refresh must not prevent it.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Mutable state owned by the background rollout writer.
@@ -1749,19 +1938,67 @@ fn open_log_file(path: &Path) -> std::io::Result<File> {
 /// queue only after it is written successfully. I/O failures drop the file handle but keep the
 /// unwritten suffix so the next barrier can reopen the file and retry.
 struct RolloutWriterState {
+    writer_task: Arc<RolloutWriterTask>,
     writer: Option<JsonlWriter>,
     /// True until a newly created rollout is first materialized.
     deferred_creation: bool,
-    pending_items: Vec<RolloutItem>,
-    meta: Option<SessionMeta>,
-    cwd: PathBuf,
+    pending_items: VecDeque<RolloutItem>,
+    /// A sealed V1 event requires a disk barrier, even if background append drained its item.
+    realtime_sync_pending: bool,
+    /// Directory entries that must reach disk before the first realtime seal is acknowledged.
+    #[cfg(unix)]
+    directories_to_sync: Vec<PathBuf>,
+    meta: Option<(SessionMeta, RolloutGitInfo)>,
+    codex_home: PathBuf,
     rollout_path: PathBuf,
     ordinal_state: RolloutOrdinalState,
+    image_owner: Option<crate::RolloutImageOwner>,
+    sqlite: codex_state::SqliteConfig,
+    image_db: tokio::sync::OnceCell<crate::RolloutImageDb>,
     last_logged_error: Option<String>,
 }
 
 impl RolloutWriterState {
-    fn add_items(&mut self, items: Vec<RolloutItem>) {
+    fn deferred(
+        rollout_path: PathBuf,
+        meta: SessionMeta,
+        git_info: RolloutGitInfo,
+        writer_lock: Option<Arc<crate::WriterLockGuard>>,
+        config: &impl RolloutConfigView,
+        image_owner: Option<crate::RolloutImageOwner>,
+    ) -> Self {
+        Self {
+            writer_task: Arc::new(RolloutWriterTask {
+                _writer_lock: writer_lock,
+                creation_meta_flushed: Some(AtomicBool::new(false)),
+                ..Default::default()
+            }),
+            writer: None,
+            deferred_creation: true,
+            pending_items: VecDeque::new(),
+            realtime_sync_pending: false,
+            #[cfg(unix)]
+            directories_to_sync: Vec::new(),
+            ordinal_state: RolloutOrdinalState::for_new_rollout(
+                meta.history_mode,
+                meta.history_base,
+            ),
+            meta: Some((meta, git_info)),
+            codex_home: config.codex_home().to_path_buf(),
+            image_owner,
+            sqlite: config.sqlite_config().clone(),
+            image_db: tokio::sync::OnceCell::new(),
+            rollout_path,
+            last_logged_error: None,
+        }
+    }
+
+    fn add_items(&mut self, mut items: Vec<RolloutItem>) {
+        // Private projection tokens cannot authorize lookups in caller-supplied history.
+        crate::images::envelope::discard_untrusted_references(&mut items);
+        self.realtime_sync_pending |= items
+            .iter()
+            .any(|item| item.realtime_observed_at_ms().is_some());
         self.pending_items.extend(items);
     }
 
@@ -1769,7 +2006,7 @@ impl RolloutWriterState {
         if self.is_deferred() {
             return;
         }
-        if let Err(err) = self.flush().await {
+        if let Err(err) = self.write_pending_with_recovery("append").await {
             self.enter_recovery_mode(&err);
         }
     }
@@ -1782,7 +2019,21 @@ impl RolloutWriterState {
         if self.is_deferred() && self.pending_items.is_empty() {
             return Ok(());
         }
-        self.write_pending_with_recovery("flush").await
+        self.write_pending_with_recovery("flush").await?;
+        if self.realtime_sync_pending
+            && let Some(writer) = self.writer.as_mut()
+        {
+            writer.file.sync_data().await?;
+            #[cfg(unix)]
+            {
+                for directory in &self.directories_to_sync {
+                    tokio::fs::File::open(directory).await?.sync_all().await?;
+                }
+                self.directories_to_sync.clear();
+            }
+            self.realtime_sync_pending = false;
+        }
+        Ok(())
     }
 
     async fn shutdown(&mut self) -> std::io::Result<()> {
@@ -1843,6 +2094,10 @@ impl RolloutWriterState {
             return Ok(());
         }
 
+        #[cfg(unix)]
+        if self.directories_to_sync.is_empty() {
+            self.directories_to_sync = rollout_directories_to_sync(&self.rollout_path)?;
+        }
         let file = open_log_file(self.rollout_path.as_path())?;
         self.writer = Some(JsonlWriter {
             file: tokio::fs::File::from_std(file),
@@ -1852,17 +2107,20 @@ impl RolloutWriterState {
     }
 
     async fn write_session_meta_if_needed(&mut self) -> std::io::Result<()> {
-        let Some(session_meta) = self.meta.as_ref().cloned() else {
+        let Some((session_meta, git_info)) = self.meta.clone() else {
             return Ok(());
         };
         write_session_meta(
             self.writer.as_mut(),
             &mut self.ordinal_state,
             session_meta,
-            &self.cwd,
+            git_info,
         )
         .await?;
         self.meta = None;
+        if let Some(flushed) = &self.writer_task.creation_meta_flushed {
+            flushed.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1870,53 +2128,64 @@ impl RolloutWriterState {
         self.ensure_writer_open().await?;
         self.write_session_meta_if_needed().await?;
 
-        self.write_pending_items_once().await?;
+        let image_owner = if let Some(owner) = self.image_owner
+            && crate::images::rollout_items_contain_externalizable_images(&mut self.pending_items)
+            && matches!(
+                rollout_image_home(self.codex_home.as_path(), self.rollout_path.as_path()).await,
+                // Standalone readers must be able to locate the same database from the path.
+                Ok((path, owner_home)) if source_home_for_path(&path) == Some(owner_home.as_path())
+                    && tokio::fs::canonicalize(&self.codex_home)
+                    .await
+                    .is_ok_and(|home| home == owner_home)
+            ) {
+            Some(owner)
+        } else {
+            None
+        };
 
-        if let Some(writer) = self.writer.as_mut() {
-            writer.file.flush().await?;
-        }
-        Ok(())
-    }
-
-    async fn write_pending_items_once(&mut self) -> std::io::Result<()> {
         let Some(writer) = self.writer.as_mut() else {
             return Err(IoError::other("rollout writer is not open"));
         };
-
-        let mut written_count = 0usize;
-        let mut write_result = Ok(());
-        for item in &self.pending_items {
-            match self.ordinal_state.current() {
-                Ok(ordinal) => match writer.write_rollout_item(item, ordinal).await {
-                    Ok(()) => self.ordinal_state.advance(),
-                    Err(err) => {
-                        write_result = Err(err);
-                        break;
-                    }
-                },
-                Err(err) => {
-                    write_result = Err(err);
-                    break;
-                }
+        // Pop only after a successful append. On error the queue is the exact retry suffix.
+        while let Some(item) = self.pending_items.front_mut() {
+            let ordinal = self.ordinal_state.current()?;
+            // Commit the blobs before exposing their references. If an append never succeeds,
+            // deleting the thread also releases the ownership created by that attempt.
+            if let Some(owner) = image_owner
+                && let Err(error) = crate::images::externalize_with_db(
+                    &self.codex_home,
+                    &self.sqlite,
+                    &self.image_db,
+                    owner,
+                    std::slice::from_mut(item),
+                )
+                .await
+            {
+                warn!("failed to store rollout images; preserving inline images: {error}");
             }
-            written_count += 1;
+            writer.write_rollout_item(item, ordinal).await?;
+            self.ordinal_state.advance();
+            self.pending_items.pop_front();
         }
-
-        if written_count > 0 {
-            self.pending_items.drain(..written_count);
-        }
-
-        write_result
+        writer.file.flush().await
     }
 }
 
 async fn rollout_writer(
-    mut state: RolloutWriterState,
+    state: &mut RolloutWriterState,
     mut rx: mpsc::Receiver<RolloutCmd>,
 ) -> std::io::Result<()> {
     // Process rollout commands
     while let Some(cmd) = rx.recv().await {
         match cmd {
+            RolloutCmd::ReadUnpersistedSessionMeta { ack } => {
+                let metadata = if state.is_deferred() {
+                    state.meta.as_ref().map(|(meta, _)| meta.clone())
+                } else {
+                    None
+                };
+                let _ = ack.send(metadata);
+            }
             RolloutCmd::AddItems(items) => {
                 state.add_items(items);
                 state.flush_if_materialized().await;
@@ -1946,30 +2215,38 @@ async fn rollout_writer(
     Ok(())
 }
 
+/// Capture the Git fields shared by thread metadata and the initial rollout header.
+pub async fn collect_session_git_info(cwd: &Path) -> Option<ProtocolGitInfo> {
+    get_git_repo_root(cwd)?;
+    let info = collect_git_info(cwd).await?;
+    Some(ProtocolGitInfo {
+        commit_hash: info.commit_hash,
+        branch: info.branch,
+        repository_url: info.repository_url,
+    })
+}
+
 async fn write_session_meta(
     mut writer: Option<&mut JsonlWriter>,
     ordinal_state: &mut RolloutOrdinalState,
     session_meta: SessionMeta,
-    cwd: &Path,
+    git_info: RolloutGitInfo,
 ) -> std::io::Result<()> {
-    let git_info = if get_git_repo_root(cwd).is_some() {
-        collect_git_info(cwd).await.map(|info| ProtocolGitInfo {
-            commit_hash: info.commit_hash,
-            branch: info.branch,
-            repository_url: info.repository_url,
-        })
-    } else {
-        None
+    let git_info = match git_info {
+        RolloutGitInfo::Captured(git) => git,
+        RolloutGitInfo::CollectOnWrite => collect_session_git_info(&session_meta.cwd).await,
     };
     let session_meta_line = SessionMetaLine {
         meta: session_meta,
         git: git_info,
     };
 
-    let rollout_item = RolloutItem::SessionMeta(session_meta_line);
+    let mut rollout_item = RolloutItem::SessionMeta(Box::new(session_meta_line));
     if let Some(writer) = writer.as_mut() {
         let ordinal = ordinal_state.current()?;
-        writer.write_rollout_item(&rollout_item, ordinal).await?;
+        writer
+            .write_rollout_item(&mut rollout_item, ordinal)
+            .await?;
         ordinal_state.advance();
     }
     Ok(())
@@ -1988,7 +2265,9 @@ pub async fn append_rollout_item_to_path(
         open_rollout_for_append(rollout_path, /*writer_lock*/ None).await?;
     let ordinal = ordinal_state.current()?;
     let mut writer = JsonlWriter { file };
-    writer.write_rollout_item(item, ordinal).await
+    let mut item = item.clone();
+    crate::images::envelope::discard_untrusted_references(std::slice::from_mut(&mut item));
+    writer.write_rollout_item(&mut item, ordinal).await
 }
 
 async fn open_rollout_for_append(
@@ -2006,7 +2285,7 @@ async fn open_rollout_for_append(
             .append(true)
             .open(path_for_open.as_path())?;
         if refresh_modified_time {
-            file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))?;
+            refresh_rollout_modified_time(&file)?;
         }
         ensure_rollout_is_newline_terminated(&mut file)?;
         let ordinal_state = ordinal_state_for_rollout(&mut file, path_for_open.as_path())?;
@@ -2048,7 +2327,7 @@ struct RolloutLineRef<'a> {
 impl JsonlWriter {
     async fn write_rollout_item(
         &mut self,
-        rollout_item: &RolloutItem,
+        rollout_item: &mut RolloutItem,
         ordinal: Option<u64>,
     ) -> std::io::Result<()> {
         let timestamp_format: &[FormatItem] = format_description!(
@@ -2058,15 +2337,20 @@ impl JsonlWriter {
             .format(timestamp_format)
             .map_err(|e| IoError::other(format!("failed to format timestamp: {e}")))?;
 
-        let line = RolloutLineRef {
-            timestamp,
-            ordinal,
-            item: rollout_item,
-        };
-        self.write_line(&line).await
-    }
-    async fn write_line(&mut self, item: &impl serde::Serialize) -> std::io::Result<()> {
-        let mut json = serde_json::to_string(item)?;
+        let mut json =
+            if crate::rollout_image_references(std::slice::from_mut(rollout_item)).is_empty() {
+                serde_json::to_string(&RolloutLineRef {
+                    timestamp,
+                    ordinal,
+                    item: rollout_item,
+                })?
+            } else {
+                crate::images::envelope::encode(crate::RolloutLine {
+                    timestamp,
+                    ordinal,
+                    item: rollout_item.clone(),
+                })?
+            };
         json.push('\n');
         self.file.write_all(json.as_bytes()).await?;
         self.file.flush().await?;
@@ -2098,7 +2382,8 @@ impl From<codex_state::ThreadsPage> for ThreadsPage {
     }
 }
 
-fn thread_item_from_state_metadata(
+/// Projects a SQLite row into the rollout summary used by thread listings.
+pub fn thread_item_from_state_metadata(
     item: codex_state::ThreadMetadata,
     parent_thread_id: Option<ThreadId>,
 ) -> ThreadItem {
@@ -2121,6 +2406,7 @@ fn thread_item_from_state_metadata(
                 .unwrap_or(SessionSource::Unknown),
         ),
         history_mode: item.history_mode,
+        attached_to_thread_id: item.attached_thread_parent_id,
         parent_thread_id,
         agent_nickname: item.agent_nickname,
         agent_role: item.agent_role,
@@ -2169,10 +2455,11 @@ async fn resume_candidate_matches_cwd(
         return true;
     }
 
-    if let Ok((items, _, _)) = RolloutRecorder::load_rollout_items(rollout_path).await
+    if let Ok((items, _, _)) = RolloutRecorder::load_stored_items(rollout_path).await
         && let Some(latest_turn_context_cwd) = items.iter().rev().find_map(|item| match item {
             RolloutItem::TurnContext(turn_context) => Some(&turn_context.cwd),
-            RolloutItem::SessionMeta(_)
+            RolloutItem::DynamicToolsUpdated { .. }
+            | RolloutItem::SessionMeta(_)
             | RolloutItem::ResponseItem(_)
             | RolloutItem::InterAgentCommunication(_)
             | RolloutItem::InterAgentCommunicationMetadata { .. }
@@ -2182,7 +2469,7 @@ async fn resume_candidate_matches_cwd(
             | RolloutItem::TokenUsageRecord(_)
             | RolloutItem::RetainedContext(_)
             | RolloutItem::SecurityRiskScore(_)
-            | RolloutItem::EventMsg(_) => None,
+            | RolloutItem::EventMsg { .. } => None,
         })
     {
         return cwd_matches(latest_turn_context_cwd.as_path(), cwd);

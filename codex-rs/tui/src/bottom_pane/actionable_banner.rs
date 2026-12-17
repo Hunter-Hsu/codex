@@ -8,12 +8,13 @@ use super::BottomPaneView;
 use super::SelectionItem;
 use super::SelectionViewParams;
 use super::list_selection_view::ListSelectionView;
+use crate::keymap::RuntimeKeymap;
 use crate::render::Insets;
 use crate::render::RectExt;
 use crate::render::renderable::Renderable;
 use crate::terminal_palette::best_color;
 use crate::terminal_palette::default_fg;
-use crate::wrapping::word_wrap_lines;
+use crate::wrapping::word_wrap_line_with_source;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
@@ -21,9 +22,9 @@ use crossterm::event::KeyModifiers;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
+use ratatui::style::Style;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
-use ratatui::widgets::Paragraph;
 use ratatui::widgets::Widget;
 use std::cell::Cell;
 
@@ -32,6 +33,8 @@ pub(crate) struct ActionableBanner {
     pub(crate) title: String,
     pub(crate) description: String,
     pub(crate) actions: Vec<SelectionItem>,
+    /// Let an inline picker use ↑/↓ and Enter while the composer is empty.
+    pub(crate) arrow_navigation: bool,
     pub(crate) initial_selected_idx: Option<usize>,
     pub(crate) dismissal: BannerDismissal,
     pub(crate) view_id: Option<&'static str>,
@@ -52,6 +55,8 @@ pub(super) struct InlineBanner {
     pub(super) visible: Cell<bool>,
     dismissed: bool,
     visible_action_count: Cell<usize>,
+    // Only navigate when every choice is visible, including after a resize.
+    navigation_action_count: Option<usize>,
 }
 
 enum InlineBannerContent {
@@ -112,11 +117,19 @@ impl Renderable for InlineBanner {
 struct BannerContent(Vec<Line<'static>>);
 
 impl BannerContent {
-    fn wrapped_lines(&self, width: u16) -> Vec<Line<'static>> {
-        let mut lines = word_wrap_lines(&self.0, width as usize);
+    fn wrapped_lines(&self, width: u16) -> Vec<crate::terminal_hyperlinks::HyperlinkLine> {
+        let mut lines = crate::terminal_hyperlinks::annotate_web_urls(self.0.clone())
+            .into_iter()
+            .flat_map(|source| {
+                let wrapped = word_wrap_line_with_source(&source.line, usize::from(width));
+                crate::terminal_hyperlinks::remap_source_wrapped_line(&source, wrapped)
+            })
+            .collect::<Vec<_>>();
         if lines.len() > 8 {
             lines.truncate(7);
-            lines.push("…".dim().into());
+            lines.push(crate::terminal_hyperlinks::HyperlinkLine::new(
+                "…".dim().into(),
+            ));
         }
         lines
     }
@@ -127,7 +140,14 @@ impl Renderable for BannerContent {
         let lines = self.wrapped_lines(area.width);
         // Explicit foreground avoids a terminal's separate bold color washing out the title.
         let foreground = default_fg().map(best_color).unwrap_or(Color::Reset);
-        Widget::render(Paragraph::new(lines).fg(foreground), area, buf);
+        Widget::render(
+            crate::terminal_hyperlinks::HyperlinkParagraph::new(
+                &lines,
+                Style::default().fg(foreground),
+            ),
+            area,
+            buf,
+        );
     }
 
     fn desired_height(&self, width: u16) -> u16 {
@@ -153,12 +173,22 @@ impl From<ActionableBanner> for SelectionViewParams {
             header: Box::new(BannerContent(lines)),
             items: banner.actions,
             initial_selected_idx: banner.initial_selected_idx,
-            ..Default::default()
+            ..Self::picker()
         }
     }
 }
 
 impl BottomPane {
+    pub(crate) fn transfer_inline_banner_from(&mut self, previous: &mut Self) {
+        self.inline_banner = previous.inline_banner.take();
+        if let Some(banner) = &mut self.inline_banner
+            && let InlineBannerContent::Actions(view) = &mut banner.content
+        {
+            view.app_event_tx = self.app_event_tx.clone();
+        }
+        self.request_redraw();
+    }
+
     pub(crate) fn show_actionable_banner(&mut self, banner: ActionableBanner) {
         self.show_selection_view(banner.into());
     }
@@ -168,7 +198,9 @@ impl BottomPane {
         self.inline_banner = banner.map(|banner| {
             let dismissal = banner.dismissal;
             let has_actions = !banner.actions.is_empty();
+            let navigation_action_count = banner.arrow_navigation.then_some(banner.actions.len());
             let mut params: SelectionViewParams = banner.into();
+            params.auto_number_shortcuts = navigation_action_count.is_none();
             params.header_gap = 0;
             params.allow_cancel = dismissal == BannerDismissal::Dismissible;
             for item in &mut params.items {
@@ -177,6 +209,9 @@ impl BottomPane {
             let hint = match (dismissal, has_actions) {
                 (BannerDismissal::Persistent, true) => "Press a number to choose",
                 (BannerDismissal::Persistent, false) => "",
+                (BannerDismissal::Dismissible, true) if navigation_action_count.is_some() => {
+                    "↑↓ choose · enter select · esc dismiss · type to continue"
+                }
                 (BannerDismissal::Dismissible, true) => {
                     "Press a number to choose · esc to dismiss · type to continue"
                 }
@@ -189,7 +224,12 @@ impl BottomPane {
                     InlineBannerContent::Actions(Box::new(ListSelectionView::new(
                         params,
                         self.app_event_tx.clone(),
-                        self.keymap.list.clone(),
+                        if navigation_action_count.is_some() {
+                            // Inline arrows and Enter are fixed so typing still reaches the composer.
+                            RuntimeKeymap::default_list()
+                        } else {
+                            self.keymap.list.clone()
+                        },
                     )))
                 } else {
                     InlineBannerContent::Information {
@@ -202,6 +242,7 @@ impl BottomPane {
                 visible: Cell::new(false),
                 dismissed: false,
                 visible_action_count: Cell::new(0),
+                navigation_action_count,
             }
         });
         self.request_redraw();
@@ -227,6 +268,7 @@ impl BottomPane {
     pub(super) fn handle_inline_banner_key(&mut self, key: KeyEvent) -> bool {
         // Draft input, completion menus, and paste bursts retain all of their normal keys.
         if !self.composer_is_empty()
+            || (key.code == KeyCode::Esc && self.composer.shortcut_overlay_visible())
             || self.composer.popup_active()
             || self.composer.is_in_paste_burst()
             || self.composer_should_handle_vim_insert_escape(key)
@@ -242,22 +284,30 @@ impl BottomPane {
         if !banner.visible.get() || banner.dismissed {
             return false;
         }
-        match key.code {
-            KeyCode::Esc if banner.dismissal == BannerDismissal::Persistent => return false,
-            KeyCode::Esc => {
-                banner.dismissed = true;
+        if key.code == KeyCode::Esc {
+            if banner.dismissal == BannerDismissal::Persistent {
+                return false;
             }
-            KeyCode::Char(digit @ '1'..='9') => {
-                if digit as usize - '1' as usize >= banner.visible_action_count.get() {
-                    return false;
+            banner.dismissed = true;
+        } else {
+            let visible = banner.visible_action_count.get();
+            let actionable = match (banner.navigation_action_count, key.code) {
+                (None, KeyCode::Char(digit @ '1'..='9')) => {
+                    digit as usize - '0' as usize <= visible
                 }
-                let InlineBannerContent::Actions(view) = &mut banner.content else {
-                    return false;
-                };
-                view.handle_key_event(key);
-                let _ = view.take_last_selected_index();
+                (Some(count), KeyCode::Up | KeyCode::Down | KeyCode::Enter) => {
+                    visible > 0 && count == visible
+                }
+                _ => false,
+            };
+            if !actionable {
+                return false;
             }
-            _ => return false,
+            let InlineBannerContent::Actions(view) = &mut banner.content else {
+                return false;
+            };
+            view.handle_key_event(key);
+            let _ = view.take_last_selected_index();
         }
         self.request_redraw();
         true

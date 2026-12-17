@@ -1,5 +1,7 @@
+pub use crate::runtime_ownership::SetupRuntime;
 use serde::Deserialize;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -17,6 +19,7 @@ use std::sync::OnceLock;
 
 use crate::allow::AllowDenyPaths;
 use crate::allow::compute_allow_paths_for_permissions;
+use crate::app_package::registered_core_requested;
 use crate::deny_read_resolver::resolve_windows_deny_read_paths;
 use crate::helper_materialization::bundled_executable_path_for_exe;
 use crate::helper_materialization::helper_bin_dir;
@@ -235,6 +238,7 @@ pub fn run_setup_refresh(
     else {
         return Ok(());
     };
+    permissions.validate_elevated_filesystem_policy(command_cwd)?;
     let deny_read_paths =
         setup_refresh_deny_read_paths(permission_profile, workspace_roots, command_cwd)?;
     run_setup_refresh_inner(
@@ -249,16 +253,10 @@ pub fn run_setup_refresh(
             deny_read_paths: Some(deny_read_paths),
             ..SetupRootOverrides::default()
         },
+        &[],
         /*offline_proxy_settings_override*/ None,
+        current_setup_runtime(),
     )
-}
-
-pub(crate) fn run_setup_refresh_with_overrides_and_proxy_settings(
-    request: SandboxSetupRequest<'_>,
-    overrides: SetupRootOverrides,
-    offline_proxy_settings: &OfflineProxySettings,
-) -> Result<()> {
-    run_setup_refresh_inner(request, overrides, Some(offline_proxy_settings))
 }
 
 pub fn run_setup_refresh_with_extra_read_roots(
@@ -278,10 +276,12 @@ pub fn run_setup_refresh_with_extra_read_roots(
     else {
         return Ok(());
     };
+    permissions.validate_elevated_filesystem_policy(command_cwd)?;
     let deny_read_paths =
         setup_refresh_deny_read_paths(permission_profile, workspace_roots, command_cwd)?;
-    let mut read_roots = gather_read_roots(command_cwd, &permissions, env_map, codex_home);
-    read_roots.extend(extra_read_roots);
+    let runtime = current_setup_runtime();
+    let mut read_roots = gather_read_roots(command_cwd, &permissions, env_map, codex_home, runtime);
+    read_roots.extend_from_slice(&extra_read_roots);
     run_setup_refresh_inner(
         SandboxSetupRequest {
             permissions: &permissions,
@@ -297,7 +297,9 @@ pub fn run_setup_refresh_with_extra_read_roots(
             deny_read_paths: Some(deny_read_paths),
             deny_write_paths: None,
         },
+        &extra_read_roots,
         /*offline_proxy_settings_override*/ None,
+        runtime,
     )
 }
 
@@ -320,15 +322,36 @@ fn setup_refresh_deny_read_paths(
         .map_err(|err| anyhow!(err))
 }
 
-fn run_setup_refresh_inner(
+pub(crate) fn run_setup_refresh_inner(
     request: SandboxSetupRequest<'_>,
     overrides: SetupRootOverrides,
+    requested_read_roots: &[PathBuf],
     offline_proxy_settings_override: Option<&OfflineProxySettings>,
+    runtime: SetupRuntime,
 ) -> Result<()> {
-    if !request.permissions.is_enforceable_by_windows_sandbox() {
-        anyhow::bail!("unsupported filesystem permissions for Windows sandbox setup");
-    }
-    let (read_roots, write_roots) = build_payload_roots(&request, &overrides);
+    request
+        .permissions
+        .validate_elevated_filesystem_policy(request.command_cwd)?;
+    let (read_roots, write_roots) = build_payload_roots(&request, &overrides, runtime);
+    // The background helper may still be busy with another command. Only defer
+    // implicit defaults. Partition after filtering so exclusions still apply.
+    let mut requested: HashSet<_> = request
+        .permissions
+        .readable_roots_for_cwd(request.command_cwd, request.env_map)
+        .iter()
+        .chain(requested_read_roots)
+        .map(|root| canonical_path_key(root))
+        .collect();
+    requested.insert(canonical_path_key(request.command_cwd));
+    let requested_profile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|path| requested.contains(&canonical_path_key(path)));
+    let (launch_reads, read_roots): (Vec<_>, Vec<_>) = read_roots.into_iter().partition(|root| {
+        requested_profile
+            .as_deref()
+            .is_some_and(|profile| root.parent() == Some(profile))
+            || requested.contains(&canonical_path_key(root))
+    });
     let deny_read_paths = build_payload_deny_read_paths(overrides.deny_read_paths);
     let deny_write_paths = build_payload_deny_write_paths(&request, overrides.deny_write_paths);
     let offline_proxy_settings =
@@ -341,20 +364,37 @@ fn run_setup_refresh_inner(
         command_cwd: request.command_cwd.to_path_buf(),
         read_roots,
         write_roots,
+        allow_profile_listing: request.permissions.has_full_disk_read_access()
+            && overrides.read_roots.is_none(),
         deny_read_paths,
         deny_write_paths,
         proxy_ports: offline_proxy_settings.proxy_ports,
         allow_local_binding: offline_proxy_settings.allow_local_binding,
         otel: None,
-        real_user: std::env::var("USERNAME").unwrap_or_else(|_| "Administrators".to_string()),
+        real_user: crate::runtime_ownership::current_setup_user()?,
+        user_profile: std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
         mode: SetupMode::Full,
+        runtime,
         refresh_only: true,
     };
     let json = serde_json::to_vec(&payload)?;
     let b64 = BASE64_STANDARD.encode(json);
     run_setup_singleflight(b64.clone(), || {
         run_setup_refresh_payload(&b64, request.codex_home)
-    })
+    })?;
+    if !launch_reads.is_empty() {
+        let mut log = crate::logging::log_writer(&sandbox_dir(request.codex_home))
+            .ok_or_else(|| anyhow!("open daily sandbox log"))?;
+        // Preserve best-effort grants for paths the current user cannot modify.
+        crate::setup_provisioning::grant_read_acls(
+            &launch_reads,
+            &mut log,
+            /*fail_on_error*/ false,
+        )?;
+    }
+    Ok(())
 }
 
 fn run_setup_refresh_payload(b64: &str, codex_home: &Path) -> Result<()> {
@@ -372,9 +412,9 @@ fn run_setup_refresh_payload(b64: &str, codex_home: &Path) -> Result<()> {
         }
     };
     // Refresh should never request elevation; ensure verb isn't set and we don't trigger UAC.
-    let mut cmd = Command::new(&exe);
-    cmd.arg(b64)
-        .stdin(Stdio::null())
+    let mut cmd = codex_utils_process::background_command(&exe);
+    crate::launch_environment::configure_command(&mut cmd, b64)?;
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let cwd = std::env::current_dir().unwrap_or_else(|_| codex_home.to_path_buf());
@@ -487,7 +527,7 @@ impl SandboxUsersFile {
     }
 }
 
-fn is_elevated() -> Result<bool> {
+pub(crate) fn is_elevated() -> Result<bool> {
     unsafe {
         let mut administrators_group: *mut c_void = std::ptr::null_mut();
         let ok = AllocateAndInitializeSid(
@@ -510,7 +550,11 @@ fn is_elevated() -> Result<bool> {
             ));
         }
         let mut is_member = 0i32;
-        let check = CheckTokenMembership(0, administrators_group, &mut is_member as *mut _);
+        let check = CheckTokenMembership(
+            std::ptr::null_mut(),
+            administrators_group,
+            &mut is_member as *mut _,
+        );
         FreeSid(administrators_group as *mut _);
         if check == 0 {
             return Err(anyhow!("CheckTokenMembership failed: {}", GetLastError()));
@@ -550,7 +594,18 @@ fn profile_read_roots(user_profile: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn gather_helper_read_roots(codex_home: &Path) -> Vec<PathBuf> {
+pub(crate) fn current_setup_runtime() -> SetupRuntime {
+    if registered_core_requested() {
+        SetupRuntime::Registered
+    } else {
+        SetupRuntime::Legacy
+    }
+}
+
+fn gather_helper_read_roots(codex_home: &Path, runtime: SetupRuntime) -> Vec<PathBuf> {
+    if runtime == SetupRuntime::Registered {
+        return Vec::new();
+    }
     let helper_dir = helper_bin_dir(codex_home);
     let _ = std::fs::create_dir_all(&helper_dir);
     vec![helper_dir]
@@ -561,15 +616,16 @@ fn gather_full_read_roots_for_permissions(
     permissions: &ResolvedWindowsSandboxPermissions,
     env_map: &HashMap<String, String>,
     codex_home: &Path,
+    runtime: SetupRuntime,
 ) -> Vec<PathBuf> {
-    let mut roots = gather_helper_read_roots(codex_home);
+    let mut roots = gather_helper_read_roots(codex_home, runtime);
     roots.extend(
         WINDOWS_PLATFORM_DEFAULT_READ_ROOTS
             .iter()
             .map(PathBuf::from),
     );
     if let Ok(up) = std::env::var("USERPROFILE") {
-        roots.extend(profile_read_roots(Path::new(&up)));
+        roots.push(PathBuf::from(up));
     }
     roots.push(command_cwd.to_path_buf());
     roots.extend(
@@ -580,7 +636,7 @@ fn gather_full_read_roots_for_permissions(
     );
     roots.extend(
         permissions
-            .readable_roots_for_cwd(command_cwd)
+            .readable_roots_for_cwd(command_cwd, env_map)
             .into_iter()
             .filter(|root| root.parent().is_some() || !command_cwd.starts_with(root)),
     );
@@ -592,6 +648,7 @@ pub(crate) fn gather_read_roots(
     permissions: &ResolvedWindowsSandboxPermissions,
     env_map: &HashMap<String, String>,
     codex_home: &Path,
+    runtime: SetupRuntime,
 ) -> Vec<PathBuf> {
     if permissions.has_symbolic_root_read_access(command_cwd) {
         return gather_full_read_roots_for_permissions(
@@ -599,10 +656,11 @@ pub(crate) fn gather_read_roots(
             permissions,
             env_map,
             codex_home,
+            runtime,
         );
     }
 
-    let mut roots = gather_helper_read_roots(codex_home);
+    let mut roots = gather_helper_read_roots(codex_home, runtime);
     if permissions.include_platform_defaults() {
         roots.extend(
             WINDOWS_PLATFORM_DEFAULT_READ_ROOTS
@@ -610,7 +668,7 @@ pub(crate) fn gather_read_roots(
                 .map(PathBuf::from),
         );
     }
-    roots.extend(permissions.readable_roots_for_cwd(command_cwd));
+    roots.extend(permissions.readable_roots_for_cwd(command_cwd, env_map));
     canonical_existing(&roots)
 }
 
@@ -662,10 +720,7 @@ pub(crate) fn effective_write_roots_for_permissions(
     } else {
         gather_write_roots_for_permissions(permissions, command_cwd, env_map)
     };
-    let write_roots = expand_user_profile_root(write_roots);
-    let write_roots = filter_user_profile_root(write_roots);
-    let write_roots = filter_user_profile_root_exclusions(write_roots);
-    let write_roots = filter_ssh_config_dependency_roots(write_roots);
+    let write_roots = resolve_profile_roots(write_roots);
     filter_sensitive_write_roots(write_roots, codex_home)
 }
 
@@ -687,7 +742,12 @@ struct ElevationPayload {
     allow_local_binding: bool,
     otel: Option<codex_otel::StatsigMetricsSettings>,
     real_user: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_profile: Option<PathBuf>,
+    allow_profile_listing: bool,
     mode: SetupMode,
+    #[serde(default, skip_serializing_if = "SetupRuntime::is_legacy")]
+    runtime: SetupRuntime,
     #[serde(default)]
     refresh_only: bool,
 }
@@ -896,6 +956,10 @@ fn verify_setup_completed(codex_home: &Path) -> Result<()> {
     }
 }
 
+#[cfg(test)]
+#[path = "setup_refresh_tests.rs"]
+mod refresh_tests;
+
 fn run_setup_exe(
     payload: &ElevationPayload,
     needs_elevation: bool,
@@ -947,20 +1011,18 @@ fn run_setup_exe_payload(
     };
 
     if !needs_elevation {
+        let mut command = Command::new(&exe);
+        crate::launch_environment::configure_command(&mut command, payload_b64)?;
         let status = if retained_handles.is_empty() {
-            Command::new(&exe)
-                .arg(payload_b64)
+            command
                 .creation_flags(0x08000000) // CREATE_NO_WINDOW
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
         } else {
-            crate::setup_launch::spawn_with_retained_handles(
-                Command::new(&exe).arg(payload_b64),
-                retained_handles,
-            )
-            .and_then(|mut child| child.wait())
+            crate::setup_launch::spawn_with_retained_handles(&mut command, retained_handles)
+                .and_then(|mut child| child.wait())
         }
         .map_err(|err| {
             failure(
@@ -1002,7 +1064,7 @@ fn run_setup_exe_payload(
     // Hide the window for the elevated helper.
     sei.nShow = 0; // SW_HIDE
     let ok = unsafe { ShellExecuteExW(&mut sei) };
-    if ok == 0 || sei.hProcess == 0 {
+    if ok == 0 || sei.hProcess.is_null() {
         let last_error = unsafe { GetLastError() };
         let code = if last_error == ERROR_CANCELLED {
             SetupErrorCode::OrchestratorHelperLaunchCanceled
@@ -1045,6 +1107,35 @@ pub(crate) fn run_elevated_setup_with_proxy_settings(
     request: SandboxSetupRequest<'_>,
     offline_proxy_settings: &OfflineProxySettings,
 ) -> Result<()> {
+    if registered_core_requested() {
+        request
+            .permissions
+            .validate_elevated_filesystem_policy(request.command_cwd)?;
+        // Reconcile the effective command settings through the same authenticated service as setup.
+        // A filtered shell environment may differ from the app's startup environment.
+        let settings = crate::WindowsSandboxProvisioningSettings {
+            proxy_ports: offline_proxy_settings.proxy_ports.clone(),
+            allow_local_binding: offline_proxy_settings.allow_local_binding,
+        };
+        let mut listeners =
+            crate::WindowsSandboxProxyListeners::from_proxy_environment(request.env_map);
+        listeners
+            .http_ports
+            .retain(|port| settings.proxy_ports.contains(port));
+        listeners
+            .socks_ports
+            .retain(|port| settings.proxy_ports.contains(port));
+        let outcome = crate::provisioning_client::provision_windows_sandbox_via_service(
+            request.codex_home,
+            settings,
+            listeners,
+        )?;
+        anyhow::ensure!(
+            outcome == crate::WindowsSandboxProvisioningOutcome::Provisioned,
+            "registered Core reconciliation requires the sandbox service"
+        );
+        return Ok(());
+    }
     run_elevated_setup_inner(request, Some(offline_proxy_settings))
 }
 
@@ -1052,9 +1143,13 @@ fn run_elevated_setup_inner(
     request: SandboxSetupRequest<'_>,
     offline_proxy_settings_override: Option<&OfflineProxySettings>,
 ) -> Result<()> {
-    if !request.permissions.is_enforceable_by_windows_sandbox() {
-        anyhow::bail!("unsupported filesystem permissions for Windows sandbox setup");
-    }
+    anyhow::ensure!(
+        !registered_core_requested(),
+        "registered Core requires the sandbox service; retry service setup"
+    );
+    request
+        .permissions
+        .validate_elevated_filesystem_policy(request.command_cwd)?;
     // Ensure the shared sandbox directory exists before we send it to the elevated helper.
     let sbx_dir = sandbox_dir(request.codex_home);
     std::fs::create_dir_all(&sbx_dir).map_err(|err| {
@@ -1063,7 +1158,11 @@ fn run_elevated_setup_inner(
             format!("failed to create sandbox dir {}: {err}", sbx_dir.display()),
         )
     })?;
-    let payload = elevated_provisioning_payload(&request, offline_proxy_settings_override);
+    let payload = elevated_provisioning_payload(
+        &request,
+        offline_proxy_settings_override,
+        crate::runtime_ownership::current_setup_user()?,
+    );
     let needs_elevation = !is_elevated().map_err(|err| {
         failure(
             SetupErrorCode::OrchestratorElevationCheckFailed,
@@ -1076,6 +1175,7 @@ fn run_elevated_setup_inner(
 fn elevated_provisioning_payload(
     request: &SandboxSetupRequest<'_>,
     offline_proxy_settings_override: Option<&OfflineProxySettings>,
+    real_user: String,
 ) -> ElevationPayload {
     let offline_proxy_settings =
         offline_proxy_settings_for_request(request, offline_proxy_settings_override);
@@ -1091,9 +1191,12 @@ fn elevated_provisioning_payload(
         deny_write_paths: Vec::new(),
         proxy_ports: offline_proxy_settings.proxy_ports,
         allow_local_binding: offline_proxy_settings.allow_local_binding,
-        real_user: std::env::var("USERNAME").unwrap_or_else(|_| "Administrators".to_string()),
+        real_user,
         otel: codex_otel::global_statsig_metrics_settings(),
+        user_profile: None,
+        allow_profile_listing: false,
         mode: SetupMode::InteractiveProvision,
+        runtime: SetupRuntime::Legacy,
         refresh_only: false,
     }
 }
@@ -1103,15 +1206,23 @@ pub fn run_elevated_provisioning_setup(
     real_user: &str,
     settings: crate::WindowsSandboxProvisioningSettings,
 ) -> Result<()> {
-    run_elevated_provisioning_setup_with_retained_handles(codex_home, real_user, settings, &[])
+    run_elevated_provisioning_setup_with_retained_handles(
+        codex_home,
+        real_user,
+        settings,
+        current_setup_runtime(),
+        &[],
+    )
 }
 
 /// Runs service provisioning with directory protections retained by the helper
 /// itself, so they survive an unexpected exit of the provisioning service.
+/// The runtime must describe the authenticated client, not the shared service image.
 pub fn run_elevated_provisioning_setup_with_retained_handles(
     codex_home: &Path,
     real_user: &str,
     settings: crate::WindowsSandboxProvisioningSettings,
+    runtime: SetupRuntime,
     retained_handles: &[BorrowedHandle<'_>],
 ) -> Result<()> {
     if !codex_home.is_absolute()
@@ -1164,7 +1275,12 @@ pub fn run_elevated_provisioning_setup_with_retained_handles(
         allow_local_binding: settings.allow_local_binding,
         otel: codex_otel::global_statsig_metrics_settings(),
         real_user: real_user.to_string(),
+        user_profile: std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        allow_profile_listing: false,
         mode: SetupMode::ProvisionOnly,
+        runtime,
         refresh_only: false,
     };
     run_setup_exe(
@@ -1178,6 +1294,7 @@ pub fn run_elevated_provisioning_setup_with_retained_handles(
 pub(crate) fn build_payload_roots(
     request: &SandboxSetupRequest<'_>,
     overrides: &SetupRootOverrides,
+    runtime: SetupRuntime,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let write_roots = effective_write_roots_for_setup(
         request.permissions,
@@ -1189,7 +1306,7 @@ pub(crate) fn build_payload_roots(
     let mut read_roots = if let Some(roots) = overrides.read_roots.as_deref() {
         // An explicit override is the split policy's complete readable set. Keep only the
         // helper/platform roots the elevated setup needs; do not re-add legacy cwd/full-read roots.
-        let mut read_roots = gather_helper_read_roots(request.codex_home);
+        let mut read_roots = gather_helper_read_roots(request.codex_home, runtime);
         if overrides.read_roots_include_platform_defaults {
             read_roots.extend(
                 WINDOWS_PLATFORM_DEFAULT_READ_ROOTS
@@ -1205,13 +1322,14 @@ pub(crate) fn build_payload_roots(
             request.permissions,
             request.env_map,
             request.codex_home,
+            runtime,
         )
     };
-    read_roots = expand_user_profile_root(read_roots);
-    read_roots = filter_user_profile_root(read_roots);
-    read_roots = filter_user_profile_root_exclusions(read_roots);
-    read_roots = filter_ssh_config_dependency_roots(read_roots);
-    let write_root_set: HashSet<PathBuf> = write_roots.iter().cloned().collect();
+    read_roots = resolve_profile_roots(read_roots);
+    let write_root_set: HashSet<_> = write_roots
+        .iter()
+        .map(|root| canonicalize_path(root))
+        .collect();
     let deny_read_keys: Vec<String> = overrides
         .deny_read_paths
         .as_deref()
@@ -1220,7 +1338,7 @@ pub(crate) fn build_payload_roots(
         .map(|path| canonical_path_key(path))
         .collect();
     read_roots.retain(|root| {
-        if write_root_set.contains(root) {
+        if !write_root_set.is_empty() && write_root_set.contains(&canonicalize_path(root)) {
             return false;
         }
         if deny_read_keys.is_empty() {
@@ -1258,102 +1376,59 @@ fn build_payload_deny_read_paths(explicit_deny_read_paths: Option<Vec<PathBuf>>)
     explicit_deny_read_paths.unwrap_or_default()
 }
 
-fn expand_user_profile_root(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+fn resolve_profile_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     let Ok(user_profile) = std::env::var("USERPROFILE") else {
         return roots;
     };
-    expand_user_profile_root_for(roots, Path::new(&user_profile))
+    resolve_profile_roots_for(roots, Path::new(&user_profile))
 }
 
 fn expand_user_profile_root_for(roots: Vec<PathBuf>, user_profile: &Path) -> Vec<PathBuf> {
-    let user_profile_key = canonical_path_key(user_profile);
-    let mut expanded = Vec::new();
+    let mut by_path = BTreeMap::new();
     for root in roots {
-        if canonical_path_key(&root) == user_profile_key {
-            expanded.extend(profile_read_roots(user_profile));
-        } else {
-            expanded.push(root);
+        by_path.entry(canonical_path_key(&root)).or_insert(root);
+    }
+    if by_path.remove(&canonical_path_key(user_profile)).is_some() {
+        // Keep the profile spelling so launch setup can recognize expanded children.
+        for child in profile_read_roots(user_profile) {
+            by_path.insert(canonical_path_key(&child), child);
         }
     }
-
-    expanded.sort_by_key(|root| canonical_path_key(root));
-    expanded.dedup_by(|a, b| canonical_path_key(a.as_path()) == canonical_path_key(b.as_path()));
-    expanded
+    by_path.into_values().collect()
 }
 
-fn filter_user_profile_root(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
-    let Ok(user_profile) = std::env::var("USERPROFILE") else {
-        return roots;
-    };
-    let user_profile_key = canonical_path_key(Path::new(&user_profile));
-    roots.retain(|root| canonical_path_key(root) != user_profile_key);
-    roots
-}
-
-fn filter_user_profile_root_exclusions(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
-    let Ok(user_profile) = std::env::var("USERPROFILE") else {
-        return roots;
-    };
-    let user_profile = Path::new(&user_profile);
-    roots.retain(|root| !is_user_profile_root_exclusion(root, user_profile));
-    roots
-}
-
-fn is_user_profile_root_exclusion(root: &Path, user_profile: &Path) -> bool {
-    let root_key = canonical_path_key(root);
-    let profile_key = canonical_path_key(user_profile);
-    let profile_prefix = format!("{}/", profile_key.trim_end_matches('/'));
-    let Some(relative_key) = root_key.strip_prefix(&profile_prefix) else {
-        return false;
-    };
-    let Some(child_name) = relative_key
-        .split('/')
-        .next()
-        .filter(|name| !name.is_empty())
-    else {
-        return false;
-    };
-
-    USERPROFILE_ROOT_EXCLUSIONS
+fn resolve_profile_roots_for(roots: Vec<PathBuf>, user_profile: &Path) -> Vec<PathBuf> {
+    let expanded = expand_user_profile_root_for(roots, user_profile);
+    // Resolve aliases again when enforcing exclusions, including junctions
+    // discovered while enumerating the profile.
+    let dependencies = ssh_config_dependency_paths(user_profile);
+    let user_profile_key = canonical_path_key(user_profile);
+    let profile_prefix = format!("{}/", user_profile_key.trim_end_matches('/'));
+    let mut excluded = USERPROFILE_ROOT_EXCLUSIONS
         .iter()
-        .any(|excluded| child_name.eq_ignore_ascii_case(excluded))
+        .map(|name| name.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    for path in dependencies {
+        if let Some(child) = profile_child(&canonical_path_key(&path), &profile_prefix) {
+            excluded.insert(child.to_string());
+        }
+    }
+    expanded
+        .into_iter()
+        .filter(|root| {
+            let key = canonical_path_key(root);
+            key != user_profile_key
+                && profile_child(&key, &profile_prefix)
+                    .is_none_or(|child| !excluded.contains(child))
+        })
+        .collect()
 }
 
-fn filter_ssh_config_dependency_roots(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
-    let Ok(user_profile) = std::env::var("USERPROFILE") else {
-        return roots;
-    };
-    let user_profile = Path::new(&user_profile);
-    let dependency_paths = ssh_config_dependency_paths(user_profile);
-    roots.retain(|root| !is_ssh_config_dependency_root(root, user_profile, &dependency_paths));
-    roots
-}
-
-fn is_ssh_config_dependency_root(
-    root: &Path,
-    user_profile: &Path,
-    dependency_paths: &[PathBuf],
-) -> bool {
-    let Some(child_name) = user_profile_child_name(root, user_profile) else {
-        return false;
-    };
-
-    dependency_paths.iter().any(|path| {
-        user_profile_child_name(path, user_profile)
-            .is_some_and(|dependency_child| child_name.eq_ignore_ascii_case(&dependency_child))
-    })
-}
-
-fn user_profile_child_name(path: &Path, user_profile: &Path) -> Option<String> {
-    let root_key = canonical_path_key(path);
-    let profile_key = canonical_path_key(user_profile);
-    let profile_prefix = format!("{}/", profile_key.trim_end_matches('/'));
-    let relative_key = root_key.strip_prefix(&profile_prefix)?;
-    relative_key
+fn profile_child<'a>(key: &'a str, profile_prefix: &str) -> Option<&'a str> {
+    key.strip_prefix(profile_prefix)?
         .split('/')
         .next()
         .filter(|name| !name.is_empty())
-        .map(str::to_string)
 }
 
 fn filter_sensitive_write_roots(mut roots: Vec<PathBuf>, codex_home: &Path) -> Vec<PathBuf> {
@@ -1387,7 +1462,6 @@ mod tests {
     use super::WINDOWS_SANDBOX_PROXY_PORTS_ENV_KEY;
     use super::build_payload_roots;
     use super::find_setup_exe_for_current_exe;
-    use super::gather_full_read_roots_for_permissions;
     use super::gather_read_roots;
     use super::loopback_proxy_port_from_url;
     use super::offline_proxy_settings_from_env;
@@ -1409,6 +1483,7 @@ mod tests {
     use codex_protocol::permissions::FileSystemAccessMode;
     use codex_protocol::permissions::FileSystemPath;
     use codex_protocol::permissions::FileSystemSandboxEntry;
+    use codex_protocol::permissions::FileSystemSandboxPolicy;
     use codex_protocol::permissions::FileSystemSpecialPath;
     use codex_protocol::permissions::NetworkSandboxPolicy;
     use codex_protocol::permissions::project_roots_glob_pattern;
@@ -1596,9 +1671,13 @@ mod tests {
         };
 
         let payload = super::elevated_provisioning_payload(
-            &request, /*offline_proxy_settings_override*/ None,
+            &request,
+            /*offline_proxy_settings_override*/ None,
+            r"DOMAIN\alice".to_string(),
         );
 
+        assert!(matches!(payload.runtime, super::SetupRuntime::Legacy));
+        assert_eq!(payload.real_user, r"DOMAIN\alice");
         assert_eq!(payload.command_cwd, codex_home);
         assert_eq!(payload.read_roots, Vec::<PathBuf>::new());
         assert_eq!(payload.write_roots, Vec::<PathBuf>::new());
@@ -1761,6 +1840,56 @@ mod tests {
             ]
             .into_iter()
             .collect()
+        );
+    }
+
+    #[test]
+    fn setup_refresh_rejects_root_globs_before_expansion() {
+        let tmp = TempDir::new().expect("tempdir");
+        let command_cwd = tmp.path().join("workspace");
+        let codex_home = tmp.path().join("codex-home");
+        fs::create_dir_all(&command_cwd).expect("create workspace");
+        let root = command_cwd.ancestors().last().expect("filesystem root");
+        let mut file_system = FileSystemSandboxPolicy::read_only();
+        file_system.entries.push(FileSystemSandboxEntry::new(
+            FileSystemPath::GlobPattern {
+                pattern: root.join("**").display().to_string(),
+            },
+            FileSystemAccessMode::Deny,
+        ));
+        let permission_profile = PermissionProfile::from_runtime_permissions(
+            &file_system,
+            NetworkSandboxPolicy::Restricted,
+        );
+        let workspace_roots = workspace_roots_for(&command_cwd);
+        let env_map = HashMap::new();
+        let errors = [
+            super::run_setup_refresh(
+                &permission_profile,
+                &workspace_roots,
+                &command_cwd,
+                &env_map,
+                &codex_home,
+                /*proxy_enforced*/ false,
+            )
+            .expect_err("root glob must be rejected before expansion"),
+            super::run_setup_refresh_with_extra_read_roots(
+                &permission_profile,
+                &workspace_roots,
+                &command_cwd,
+                &env_map,
+                &codex_home,
+                Vec::new(),
+                /*proxy_enforced*/ false,
+            )
+            .expect_err("root glob must be rejected before expansion"),
+        ];
+
+        let expected =
+            "elevated Windows sandbox requires effective `:root` read access".to_string();
+        assert_eq!(
+            errors.map(|err| err.to_string()),
+            [expected.clone(), expected]
         );
     }
 
@@ -2111,7 +2240,7 @@ mod tests {
     }
 
     #[test]
-    fn is_user_profile_root_exclusion_blocks_configured_children() {
+    fn profile_roots_exclude_sensitive_children() {
         let tmp = TempDir::new().expect("tempdir");
         let user_profile = tmp.path().join("user-profile");
         let documents = user_profile.join("Documents");
@@ -2125,30 +2254,21 @@ mod tests {
         fs::create_dir_all(&tsh_child).expect("create tsh child");
         fs::create_dir_all(&other_root).expect("create other root");
 
-        assert!(!super::is_user_profile_root_exclusion(
-            &documents,
-            &user_profile
-        ));
-        assert!(!super::is_user_profile_root_exclusion(
-            &app_data,
-            &user_profile
-        ));
-        assert!(super::is_user_profile_root_exclusion(
-            &ssh_child,
-            &user_profile
-        ));
-        assert!(super::is_user_profile_root_exclusion(
-            &tsh_child,
-            &user_profile
-        ));
-        assert!(!super::is_user_profile_root_exclusion(
-            &other_root,
-            &user_profile
-        ));
+        let roots = super::resolve_profile_roots_for(
+            vec![
+                documents.clone(),
+                app_data.clone(),
+                ssh_child,
+                tsh_child,
+                other_root.clone(),
+            ],
+            &user_profile,
+        );
+        assert_eq!(vec![other_root, app_data, documents], roots);
     }
 
     #[test]
-    fn is_ssh_config_dependency_root_blocks_config_dependencies() {
+    fn profile_roots_exclude_ssh_config_dependencies() {
         let tmp = TempDir::new().expect("tempdir");
         let user_profile = tmp.path().join("user-profile");
         let documents = user_profile.join("Documents");
@@ -2169,49 +2289,50 @@ mod tests {
         fs::write(key_dir.join("id_ed25519"), "").expect("write key");
         fs::write(include_dir.join("config"), "User git\n").expect("write included config");
 
-        let dependency_paths = super::ssh_config_dependency_paths(&user_profile);
+        let alias = tmp.path().join("alias");
+        let junction = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&alias)
+            .arg(&key_dir)
+            .output()
+            .expect("create junction");
+        assert!(junction.status.success(), "mklink failed: {junction:?}");
 
-        assert!(!super::is_ssh_config_dependency_root(
-            &documents,
+        let roots = super::resolve_profile_roots_for(
+            vec![
+                user_profile.clone(),
+                key_dir.join("id_ed25519"),
+                include_dir,
+                alias,
+                other_root.clone(),
+            ],
             &user_profile,
-            &dependency_paths
-        ));
-        assert!(super::is_ssh_config_dependency_root(
-            &key_dir,
-            &user_profile,
-            &dependency_paths
-        ));
-        assert!(super::is_ssh_config_dependency_root(
-            &include_dir.join("config"),
-            &user_profile,
-            &dependency_paths
-        ));
-        assert!(!super::is_ssh_config_dependency_root(
-            &other_root,
-            &user_profile,
-            &dependency_paths
-        ));
+        );
+        assert_eq!(vec![other_root, documents], roots);
     }
 
     #[test]
-    fn expand_user_profile_root_for_replaces_profile_root_with_children() {
+    fn profile_roots_keep_the_expanded_child_spelling() {
         let tmp = TempDir::new().expect("tempdir");
         let user_profile = tmp.path().join("user-profile");
         let documents = user_profile.join("Documents");
-        let excluded = user_profile.join(".local");
+        let local = user_profile.join(".local");
         let other_root = tmp.path().join("other-root");
         fs::create_dir_all(&documents).expect("create documents");
-        fs::create_dir_all(&excluded).expect("create excluded dir");
+        fs::create_dir_all(&local).expect("create local dir");
         fs::create_dir_all(&other_root).expect("create other root");
 
-        let roots = super::expand_user_profile_root_for(
-            vec![user_profile.clone(), other_root.clone()],
+        let alias = user_profile.join("DOCUMENTS");
+        let roots = super::resolve_profile_roots_for(
+            vec![
+                alias,
+                user_profile.clone(),
+                documents.clone(),
+                other_root.clone(),
+            ],
             &user_profile,
         );
-        let actual: HashSet<PathBuf> = roots.into_iter().collect();
-        let expected: HashSet<PathBuf> = [documents, excluded, other_root].into_iter().collect();
-
-        assert_eq!(expected, actual);
+        assert_eq!(vec![other_root, local, documents], roots);
     }
 
     #[test]
@@ -2223,11 +2344,7 @@ mod tests {
         fs::create_dir_all(&codex_home).expect("create codex home");
         fs::create_dir_all(&documents).expect("create documents");
 
-        let mut roots =
-            super::expand_user_profile_root_for(vec![user_profile.clone()], &user_profile);
-        let user_profile_key = super::canonical_path_key(&user_profile);
-        roots.retain(|root| super::canonical_path_key(root) != user_profile_key);
-        roots.retain(|root| !super::is_user_profile_root_exclusion(root, &user_profile));
+        let roots = super::resolve_profile_roots_for(vec![user_profile.clone()], &user_profile);
         let roots = super::filter_sensitive_write_roots(roots, &codex_home);
 
         assert_eq!(vec![documents], roots);
@@ -2243,11 +2360,65 @@ mod tests {
         let workspace_roots = workspace_roots_for(command_cwd.as_path());
         let permissions = permissions_for(&permission_profile, workspace_roots.as_slice());
 
-        let roots = gather_read_roots(&command_cwd, &permissions, &HashMap::new(), &codex_home);
+        let roots = gather_read_roots(
+            &command_cwd,
+            &permissions,
+            &HashMap::new(),
+            &codex_home,
+            super::SetupRuntime::Legacy,
+        );
         let expected =
             dunce::canonicalize(helper_bin_dir(&codex_home)).expect("canonical helper dir");
 
         assert!(roots.contains(&expected));
+    }
+
+    #[test]
+    fn helper_read_roots_only_create_a_legacy_bin() {
+        let tmp = TempDir::new().expect("tempdir");
+        for runtime in [super::SetupRuntime::Registered, super::SetupRuntime::Legacy] {
+            let home = tmp.path().join(format!("{runtime:?}"));
+            let roots = super::gather_helper_read_roots(&home, runtime);
+            match runtime {
+                super::SetupRuntime::Registered => {
+                    assert_eq!(roots, Vec::<PathBuf>::new());
+                    assert!(!home.exists());
+                }
+                super::SetupRuntime::Legacy => {
+                    assert_eq!(roots, vec![helper_bin_dir(&home)]);
+                    assert!(helper_bin_dir(&home).is_dir());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registered_payload_preserves_explicit_bin_read_root() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let bin = helper_bin_dir(&home);
+        fs::create_dir_all(&bin).expect("create explicit root");
+        let workspace_roots = workspace_roots_for(tmp.path());
+        let permissions = permissions_for(&PermissionProfile::read_only(), &workspace_roots);
+        let (read_roots, write_roots) = build_payload_roots(
+            &super::SandboxSetupRequest {
+                permissions: &permissions,
+                command_cwd: tmp.path(),
+                env_map: &HashMap::new(),
+                codex_home: &home,
+                proxy_enforced: false,
+            },
+            &super::SetupRootOverrides {
+                read_roots: Some(vec![bin.clone()]),
+                ..super::SetupRootOverrides::default()
+            },
+            super::SetupRuntime::Registered,
+        );
+        assert_eq!(
+            read_roots,
+            vec![dunce::canonicalize(bin).expect("canonical bin")]
+        );
+        assert_eq!(write_roots, Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -2269,7 +2440,13 @@ mod tests {
         let workspace_roots = workspace_roots_for(command_cwd.as_path());
         let permissions = permissions_for(&permission_profile, workspace_roots.as_slice());
 
-        let roots = gather_read_roots(&command_cwd, &permissions, &HashMap::new(), &codex_home);
+        let roots = gather_read_roots(
+            &command_cwd,
+            &permissions,
+            &HashMap::new(),
+            &codex_home,
+            super::SetupRuntime::Legacy,
+        );
         let expected_writable =
             dunce::canonicalize(&writable_root).expect("canonical writable root");
 
@@ -2305,6 +2482,7 @@ mod tests {
                 deny_read_paths: None,
                 deny_write_paths: None,
             },
+            super::SetupRuntime::Legacy,
         );
         let expected_helper =
             dunce::canonicalize(helper_bin_dir(&codex_home)).expect("canonical helper dir");
@@ -2352,6 +2530,7 @@ mod tests {
                 deny_read_paths: None,
                 deny_write_paths: None,
             },
+            super::SetupRuntime::Legacy,
         );
         let expected_helper =
             dunce::canonicalize(helper_bin_dir(&codex_home)).expect("canonical helper dir");
@@ -2416,7 +2595,8 @@ mod tests {
             &codex_home,
             Some(&override_roots),
         );
-        let (_read_roots, payload_write_roots) = build_payload_roots(&request, &overrides);
+        let (_read_roots, payload_write_roots) =
+            build_payload_roots(&request, &overrides, super::SetupRuntime::Legacy);
 
         let expected_workspace = dunce::canonicalize(&command_cwd).expect("canonical workspace");
         let expected_extra = dunce::canonicalize(&extra_root).expect("canonical extra root");
@@ -2505,22 +2685,43 @@ mod tests {
     }
 
     #[test]
-    fn full_read_roots_preserve_legacy_platform_defaults() {
+    fn full_read_keeps_platform_and_explicit_paths_without_granting_the_drive() {
         let tmp = TempDir::new().expect("tempdir");
         let codex_home = tmp.path().join("codex-home");
         let command_cwd = tmp.path().join("workspace");
         fs::create_dir_all(&command_cwd).expect("create workspace");
-        let permission_profile = PermissionProfile::read_only();
+        let kernel = tmp.path().join("kernel");
+        fs::create_dir(&kernel).expect("create private runtime");
+        let temp = tmp.path().join("workload-temp");
+        fs::create_dir(&temp).expect("create workload temp");
+        let env = HashMap::from([("TEMP".into(), temp.to_string_lossy().into_owned())]);
+        let mut policy = FileSystemSandboxPolicy::read_only();
+        policy.entries.push(FileSystemSandboxEntry::new(
+            AbsolutePathBuf::from_absolute_path(&kernel).unwrap().into(),
+            FileSystemAccessMode::Read,
+        ));
+        policy.entries.push(FileSystemSandboxEntry::new(
+            FileSystemPath::Special {
+                value: FileSystemSpecialPath::Tmpdir,
+            },
+            FileSystemAccessMode::Read,
+        ));
+        let permission_profile =
+            PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Restricted);
         let workspace_roots = workspace_roots_for(command_cwd.as_path());
         let permissions = permissions_for(&permission_profile, workspace_roots.as_slice());
 
-        let roots = gather_full_read_roots_for_permissions(
+        let roots = gather_read_roots(
             &command_cwd,
             &permissions,
-            &HashMap::new(),
+            &env,
             &codex_home,
+            super::SetupRuntime::Legacy,
         );
 
+        assert!(roots.contains(&dunce::canonicalize(kernel).expect("canonical runtime")));
+        assert!(roots.contains(&dunce::canonicalize(temp).expect("canonical workload temp")));
+        assert!(roots.iter().all(|path| path.parent().is_some()));
         assert!(
             canonical_windows_platform_default_roots()
                 .into_iter()

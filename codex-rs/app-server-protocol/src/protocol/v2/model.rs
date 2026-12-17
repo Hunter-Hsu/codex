@@ -1,7 +1,10 @@
 use super::shared::v2_enum_from_core;
+use super::turn::CyberAccessProgram;
 use crate::JsonSchema;
 use crate::TS;
+use codex_protocol::openai_models::DaybreakAvailability as CoreDaybreakAvailability;
 use codex_protocol::openai_models::InputModality;
+use codex_protocol::openai_models::ModelAccessPrograms as CoreModelAccessPrograms;
 use codex_protocol::openai_models::ModelAvailabilityNux as CoreModelAvailabilityNux;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::openai_models::default_input_modalities;
@@ -24,14 +27,36 @@ v2_enum_from_core!(
     }
 );
 
-v2_enum_from_core!(
-    /// Multi-agent runtime supported by a model.
-    pub enum MultiAgentVersion from CoreMultiAgentVersion {
-        Disabled,
-        V1,
-        V2
+/// Multi-agent runtime supported by a model.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum MultiAgentVersion {
+    Disabled,
+    V1,
+    V2,
+}
+
+impl From<CoreMultiAgentVersion> for MultiAgentVersion {
+    fn from(value: CoreMultiAgentVersion) -> Self {
+        match value {
+            CoreMultiAgentVersion::Disabled => Self::Disabled,
+            CoreMultiAgentVersion::V1 => Self::V1,
+            // V3 selects a different set of tools on the V2 runtime.
+            CoreMultiAgentVersion::V2 | CoreMultiAgentVersion::V3 => Self::V2,
+        }
     }
-);
+}
+
+impl MultiAgentVersion {
+    pub fn to_core(self) -> CoreMultiAgentVersion {
+        match self {
+            Self::Disabled => CoreMultiAgentVersion::Disabled,
+            Self::V1 => CoreMultiAgentVersion::V1,
+            Self::V2 => CoreMultiAgentVersion::V2,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -42,7 +67,6 @@ pub struct ModelProviderCapabilitiesReadParams {}
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ModelProviderCapabilitiesReadResponse {
-    pub namespace_tools: bool,
     pub image_generation: bool,
     pub web_search: bool,
 }
@@ -51,6 +75,9 @@ pub struct ModelProviderCapabilitiesReadResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ModelListParams {
+    /// List models for this configured provider instead of the app-server default.
+    #[ts(optional = nullable)]
+    pub model_provider: Option<String>,
     /// Opaque pagination cursor returned by a previous call.
     #[ts(optional = nullable)]
     pub cursor: Option<String>,
@@ -86,6 +113,50 @@ pub struct ModelServiceTier {
     pub description: String,
 }
 
+v2_enum_from_core!(
+    /// Server-resolved Daybreak availability for this caller and model.
+    #[derive(Default)]
+    #[ts(rename_all = "camelCase")]
+    pub enum DaybreakAvailability from CoreDaybreakAvailability {
+        Available,
+        EnrollmentRequired,
+        UnavailableForModel,
+        #[default]
+        #[serde(other)]
+        Default
+    }
+);
+
+/// Caller-specific access programs and Daybreak availability from model discovery.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ModelAccessPrograms {
+    /// Accepted explicit selections.
+    pub cyber: Vec<CyberAccessProgram>,
+    /// Server-resolved Daybreak availability for this caller and model.
+    #[serde(default)]
+    pub daybreak_availability: DaybreakAvailability,
+}
+
+impl From<CoreModelAccessPrograms> for ModelAccessPrograms {
+    fn from(value: CoreModelAccessPrograms) -> Self {
+        Self {
+            cyber: value.cyber.into_iter().map(Into::into).collect(),
+            daybreak_availability: value.daybreak_availability.into(),
+        }
+    }
+}
+
+impl From<ModelAccessPrograms> for CoreModelAccessPrograms {
+    fn from(value: ModelAccessPrograms) -> Self {
+        Self {
+            cyber: value.cyber.into_iter().map(Into::into).collect(),
+            daybreak_availability: value.daybreak_availability.to_core(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -104,6 +175,7 @@ pub struct Model {
     pub default_reasoning_effort: ReasoningEffort,
     #[serde(default = "default_input_modalities")]
     pub input_modalities: Vec<InputModality>,
+    /// @deprecated Always false; models no longer support personality selection.
     #[serde(default)]
     pub supports_personality: bool,
     /// Multi-agent runtime declared by this model, when available.
@@ -116,6 +188,9 @@ pub struct Model {
     /// Catalog default service tier id for this model, when one is configured.
     #[serde(default)]
     pub default_service_tier: Option<String>,
+    /// Null when the catalog does not provide access-program metadata.
+    #[serde(default)]
+    pub available_access_programs: Option<ModelAccessPrograms>,
     // Only one model should be marked as default.
     pub is_default: bool,
 }

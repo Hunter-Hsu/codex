@@ -2,6 +2,7 @@ use std::fs;
 
 use codex_exec_server::CapabilityRootDiscoverRequest;
 use codex_exec_server::CapabilityRootsDiscoverParams;
+use codex_exec_server::FileSystemEnvironmentAccessor;
 use codex_exec_server::LOCAL_FS;
 use codex_exec_server::discover_capability_roots;
 use codex_protocol::protocol::Product;
@@ -50,8 +51,9 @@ policy:
     .expect("metadata");
 
     let root_uri = PathUri::from_host_native_path(root.path()).expect("root URI");
+    let file_system = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
     let outcome =
-        load_environment_skills_from_root(LOCAL_FS.as_ref(), &root_uri, Some(Product::Codex)).await;
+        load_environment_skills_from_root(&file_system, &root_uri, Some(Product::Codex)).await;
 
     assert_eq!(
         outcome.skills,
@@ -78,11 +80,10 @@ policy:
         }]
     );
     let atlas =
-        load_environment_skills_from_root(LOCAL_FS.as_ref(), &root_uri, Some(Product::Atlas)).await;
+        load_environment_skills_from_root(&file_system, &root_uri, Some(Product::Atlas)).await;
     assert_eq!(atlas.skills, outcome.skills);
     let filtered =
-        load_environment_skills_from_root(LOCAL_FS.as_ref(), &root_uri, Some(Product::Chatgpt))
-            .await;
+        load_environment_skills_from_root(&file_system, &root_uri, Some(Product::Chatgpt)).await;
     assert!(filtered.skills.is_empty());
 }
 
@@ -95,7 +96,10 @@ async fn executor_bundle_parser_matches_direct_environment_loader() {
     let deploy_metadata = root.path().join("skills/deploy/agents/openai.yaml");
     let audit_skill = root.path().join("nested/skills/audit/SKILL.md");
     for (path, contents) in [
-        (&plugin_manifest, r#"{"name":"demo"}"#),
+        (
+            &plugin_manifest,
+            r#"{"name":"demo","description":"Demo tools."}"#,
+        ),
         (&nested_manifest, r#"{"name":"nested"}"#),
         (
             &deploy_skill,
@@ -116,7 +120,7 @@ async fn executor_bundle_parser_matches_direct_environment_loader() {
 
     let root_uri = PathUri::from_host_native_path(root.path()).expect("root URI");
     let existing = load_environment_skills_from_root(
-        LOCAL_FS.as_ref(),
+        &FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS),
         &root_uri,
         /*restriction_product*/ None,
     )
@@ -136,7 +140,9 @@ async fn executor_bundle_parser_matches_direct_environment_loader() {
     let bundled = load_environment_skills_from_discovery(
         response.roots.first().expect("discovered root"),
         /*restriction_product*/ None,
+        /*include_plugin_descriptions*/ true,
     );
+    assert_eq!(bundled.plugin_description.as_deref(), Some("Demo tools."));
 
     assert_eq!(bundled.warnings, existing.warnings);
     assert_eq!(
@@ -184,7 +190,7 @@ async fn executor_bundle_preserves_parent_namespace_and_manifest_precedence() {
 
     let root_uri = PathUri::from_host_native_path(&skills_root).expect("skills root URI");
     let existing = load_environment_skills_from_root(
-        LOCAL_FS.as_ref(),
+        &FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS),
         &root_uri,
         /*restriction_product*/ None,
     )
@@ -202,8 +208,9 @@ async fn executor_bundle_preserves_parent_namespace_and_manifest_precedence() {
     .await
     .expect("capability discovery");
     let discovery = response.roots.first().expect("discovered root");
-    let bundled =
-        load_environment_skills_from_discovery(discovery, /*restriction_product*/ None);
+    let bundled = load_environment_skills_from_discovery(
+        discovery, /*restriction_product*/ None, /*include_plugin_descriptions*/ true,
+    );
 
     assert_eq!(discovery.plugin, None);
     assert_eq!(discovery.namespace_manifests.len(), 1);

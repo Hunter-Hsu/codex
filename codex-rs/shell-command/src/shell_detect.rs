@@ -36,8 +36,19 @@ impl DetectedShell {
     }
 }
 
+#[cfg(windows)]
+fn is_powershell_exe(path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("pwsh.exe") || name.eq_ignore_ascii_case("powershell.exe")
+    })
+}
+
 pub fn detect_shell_type(shell_path: impl AsRef<std::path::Path>) -> Option<ShellType> {
     let shell_path = shell_path.as_ref();
+    #[cfg(windows)]
+    if is_powershell_exe(shell_path) {
+        return Some(ShellType::PowerShell);
+    }
     match shell_path.as_os_str().to_str() {
         Some("zsh") => Some(ShellType::Zsh),
         Some("sh") => Some(ShellType::Sh),
@@ -60,9 +71,22 @@ pub fn detect_shell_type(shell_path: impl AsRef<std::path::Path>) -> Option<Shel
 
 #[cfg(unix)]
 fn get_user_shell_path() -> Option<PathBuf> {
+    get_user_path(|passwd| passwd.pw_shell)
+        .map(|path| PathBuf::from(path.to_string_lossy().into_owned()))
+}
+
+/// Read the current account's home directory without consulting the environment.
+#[cfg(unix)]
+pub fn get_user_home_path() -> Option<PathBuf> {
+    get_user_path(|passwd| passwd.pw_dir).filter(|path| !path.as_os_str().is_empty())
+}
+
+#[cfg(unix)]
+fn get_user_path(field: fn(&libc::passwd) -> *mut libc::c_char) -> Option<PathBuf> {
     let uid = unsafe { libc::getuid() };
     use std::ffi::CStr;
     use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
     use std::ptr;
 
     let mut passwd = MaybeUninit::<libc::passwd>::uninit();
@@ -96,14 +120,14 @@ fn get_user_shell_path() -> Option<PathBuf> {
             }
 
             let passwd = unsafe { passwd.assume_init_ref() };
-            if passwd.pw_shell.is_null() {
+            let path = field(passwd);
+            if path.is_null() {
                 return None;
             }
 
-            let shell_path = unsafe { CStr::from_ptr(passwd.pw_shell) }
-                .to_string_lossy()
-                .into_owned();
-            return Some(PathBuf::from(shell_path));
+            // Both callers select a field stored in the still-live passwd buffer.
+            let path = unsafe { CStr::from_ptr(path) };
+            return Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())));
         }
 
         if status != libc::ERANGE {
@@ -132,7 +156,7 @@ fn file_exists(path: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
-// Store PowerShell can be inaccessible to the elevated sandbox account;
+// Store PowerShell cannot run under MXC and can be inaccessible to the elevated sandbox account;
 // WindowsApps also contains valid Codex frameworks.
 fn is_inaccessible_windows_apps_powershell_path(path: &std::path::Path) -> bool {
     path.as_os_str()
@@ -156,7 +180,7 @@ fn targets_inaccessible_windows_apps_powershell(path: &std::path::Path) -> bool 
             .is_some_and(|resolved| is_inaccessible_windows_apps_powershell_path(&resolved))
 }
 
-fn is_elevated_sandbox_compatible_powershell_path(path: &std::path::Path) -> bool {
+fn is_windows_sandbox_compatible_powershell_path(path: &std::path::Path) -> bool {
     if !path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
@@ -167,19 +191,19 @@ fn is_elevated_sandbox_compatible_powershell_path(path: &std::path::Path) -> boo
     !targets_inaccessible_windows_apps_powershell(path)
 }
 
-fn get_elevated_sandbox_compatible_powershell_path(
+fn get_windows_sandbox_compatible_powershell_path(
     binary_name: &str,
     fallback_paths: &[&str],
 ) -> Option<PathBuf> {
     if let Ok(mut paths) = which::which_all(binary_name)
-        && let Some(path) = paths.find(|path| is_elevated_sandbox_compatible_powershell_path(path))
+        && let Some(path) = paths.find(|path| is_windows_sandbox_compatible_powershell_path(path))
     {
         return Some(path);
     }
 
     for path in fallback_paths {
         let path = std::path::Path::new(path);
-        if is_elevated_sandbox_compatible_powershell_path(path)
+        if is_windows_sandbox_compatible_powershell_path(path)
             && let Some(path) = file_exists(path)
         {
             return Some(path);
@@ -281,21 +305,21 @@ fn get_powershell_shell() -> Option<DetectedShell> {
 }
 
 /// Returns a replacement only when shell_path targets Store PowerShell and
-/// an elevated sandbox-compatible PowerShell executable can be discovered.
+/// an unpackaged PowerShell executable can be discovered.
 ///
-/// The caller owns the elevated-sandbox policy decision. Normal shell discovery
+/// The caller decides whether the sandbox backend requires a fallback. Normal shell discovery
 /// intentionally keeps the user's ordered PATH selection unchanged.
-pub fn fallback_powershell_shell_for_elevated_windows_sandbox(
+pub fn fallback_powershell_shell_for_windows_sandbox(
     shell_path: &std::path::Path,
 ) -> Option<DetectedShell> {
     if !cfg!(windows) || !targets_inaccessible_windows_apps_powershell(shell_path) {
         return None;
     }
 
-    let shell_path = get_elevated_sandbox_compatible_powershell_path("pwsh", PWSH_FALLBACK_PATHS)
+    let shell_path = get_windows_sandbox_compatible_powershell_path("pwsh", PWSH_FALLBACK_PATHS)
         .or_else(|| {
-        get_elevated_sandbox_compatible_powershell_path("powershell", POWERSHELL_FALLBACK_PATHS)
-    })?;
+            get_windows_sandbox_compatible_powershell_path("powershell", POWERSHELL_FALLBACK_PATHS)
+        })?;
 
     Some(DetectedShell {
         shell_type: ShellType::PowerShell,
@@ -344,11 +368,66 @@ pub fn get_shell(shell_type: ShellType) -> Option<DetectedShell> {
 }
 
 pub fn default_user_shell() -> DetectedShell {
-    default_user_shell_from_path(get_user_shell_path())
+    #[cfg(windows)]
+    let path = std::env::var_os("CODEX_POWERSHELL_PATH").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let path = get_user_shell_path();
+    default_user_shell_from_path(path)
+}
+
+// Desktop's bundle lives on a drive. Reject share and device paths before probing them.
+#[cfg(windows)]
+fn is_desktop_powershell_path(path: &std::path::Path) -> bool {
+    use std::path::Component;
+    use std::path::Prefix;
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        && path.is_absolute()
+        && is_powershell_exe(path)
+}
+
+// Ask the Windows loader to validate the image without running a shell during discovery.
+#[cfg(windows)]
+fn is_windows_image(path: &std::path::Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::CreateFileMappingW;
+    use windows_sys::Win32::System::Memory::PAGE_READONLY;
+    use windows_sys::Win32::System::Memory::SEC_IMAGE_NO_EXECUTE;
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    // SAFETY: file stays open through the call. The unnamed mapping has no views.
+    unsafe {
+        let image = CreateFileMappingW(
+            file.as_raw_handle(),
+            std::ptr::null(),
+            PAGE_READONLY | SEC_IMAGE_NO_EXECUTE,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        !image.is_null() && CloseHandle(image) != 0
+    }
 }
 
 pub fn default_user_shell_from_path(user_shell_path: Option<PathBuf>) -> DetectedShell {
     if cfg!(windows) {
+        #[cfg(windows)]
+        if let Some(path) = user_shell_path
+            && is_desktop_powershell_path(&path)
+            && !targets_inaccessible_windows_apps_powershell(&path)
+            && is_windows_image(&path)
+        {
+            return DetectedShell {
+                shell_type: ShellType::PowerShell,
+                shell_path: path,
+            };
+        }
         get_shell(ShellType::PowerShell).unwrap_or_else(ultimate_fallback_shell)
     } else {
         let user_default_shell = user_shell_path
@@ -374,6 +453,37 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_tracks_powershell_installation_and_removal() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for path in [
+            r"\\server\share\pwsh.exe",
+            r"\\?\UNC\server\share\pwsh.exe",
+            r"\\.\pipe\pwsh.exe",
+            r"C:pwsh.exe",
+        ] {
+            assert!(!is_desktop_powershell_path(std::path::Path::new(path)));
+        }
+        let path = dir.path().join("PwSh.EXE");
+        let fallback = default_user_shell_from_path(None);
+        assert_eq!(default_user_shell_from_path(Some(path.clone())), fallback);
+        std::fs::write(&path, b"MZ")?;
+        assert_eq!(default_user_shell_from_path(Some(path.clone())), fallback);
+        std::fs::copy(std::env::current_exe()?, &path)?;
+        assert_eq!(detect_shell_type(&path), Some(ShellType::PowerShell));
+        assert_eq!(
+            default_user_shell_from_path(Some(path.clone())),
+            DetectedShell {
+                shell_type: ShellType::PowerShell,
+                shell_path: path.clone(),
+            }
+        );
+        std::fs::remove_file(&path)?;
+        assert_eq!(default_user_shell_from_path(Some(path)), fallback);
+        Ok(())
+    }
+
     #[test]
     fn elevated_sandbox_filter_rejects_store_and_script_powershell_paths() {
         for path in [
@@ -385,7 +495,7 @@ mod tests {
             r"C:\PROGRAM FILES\WINDOWSAPPS\MICROSOFT.POWERSHELL\PWSH.EXE",
             r"C:\portable\pwsh.cmd",
         ] {
-            assert!(!is_elevated_sandbox_compatible_powershell_path(
+            assert!(!is_windows_sandbox_compatible_powershell_path(
                 std::path::Path::new(path)
             ));
         }
@@ -400,7 +510,7 @@ mod tests {
             r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
             r"C:\portable\NotWindowsApps\pwsh.EXE",
         ] {
-            assert!(is_elevated_sandbox_compatible_powershell_path(
+            assert!(is_windows_sandbox_compatible_powershell_path(
                 std::path::Path::new(path)
             ));
         }
@@ -421,7 +531,7 @@ mod tests {
             PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"),
         ]
         .into_iter()
-        .find(|path| is_elevated_sandbox_compatible_powershell_path(path));
+        .find(|path| is_windows_sandbox_compatible_powershell_path(path));
 
         assert_eq!(found, Some(portable));
     }

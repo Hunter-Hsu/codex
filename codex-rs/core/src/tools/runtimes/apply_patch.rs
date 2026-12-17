@@ -3,18 +3,18 @@
 //! Assumes `apply_patch` verification/approval happened upstream. Reuses the
 //! selected turn environment filesystem for both local and remote turns, with
 //! sandboxing enforced by the explicit filesystem sandbox context.
-use crate::exec::is_likely_sandbox_denied;
 use crate::session::turn_context::TurnEnvironment;
 use crate::tools::sandboxing::Approvable;
 use crate::tools::sandboxing::ApprovalAction;
 use crate::tools::sandboxing::ExecApprovalRequirement;
 use crate::tools::sandboxing::SandboxAttempt;
-use crate::tools::sandboxing::Sandboxable;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::sandboxing::ToolRuntime;
-use crate::tools::sandboxing::executor_windows_sandbox_level;
+use crate::tools::sandboxing::ensure_native_sandbox;
+use crate::tools::sandboxing::executor_windows_sandbox_selection;
 use codex_apply_patch::AppliedPatchDelta;
+use codex_apply_patch::AppliedPatchFileChange;
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchOptions;
 use codex_exec_server::FileSystemSandboxContext;
@@ -25,11 +25,11 @@ use codex_protocol::exec_output::StreamOutput;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::FileChange;
+use codex_sandboxing::SandboxDenial;
 use codex_sandboxing::SandboxType;
 use codex_sandboxing::SandboxablePreference;
 use codex_sandboxing::is_likely_executor_managed_sandbox_denied;
 use codex_sandboxing::policy_transforms::effective_permission_profile;
-use codex_sandboxing::record_filesystem_sandbox_violation;
 use codex_utils_path_uri::PathUri;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,6 +52,20 @@ pub struct ApplyPatchRequest {
     pub permissions_preapproved: bool,
 }
 
+impl ApplyPatchRequest {
+    pub(crate) fn approval_action(&self, call_id: &str) -> ApprovalAction {
+        ApprovalAction::ApplyPatch {
+            id: call_id.to_string(),
+            environment_id: self.turn_environment.selection.environment_id.clone(),
+            cwd: self.action.cwd.clone(),
+            files: self.file_paths.clone(),
+            patch: self.action.patch.clone(),
+            changes: Arc::clone(&self.changes),
+            permissions_preapproved: self.permissions_preapproved,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ApplyPatchRuntime {
     committed_delta: AppliedPatchDelta,
@@ -72,18 +86,6 @@ impl ApplyPatchRuntime {
         &self.committed_delta
     }
 
-    fn build_approval_action(req: &ApplyPatchRequest, call_id: &str) -> ApprovalAction {
-        ApprovalAction::ApplyPatch {
-            id: call_id.to_string(),
-            environment_id: req.turn_environment.selection.environment_id.clone(),
-            cwd: req.action.cwd.clone(),
-            files: req.file_paths.clone(),
-            patch: req.action.patch.clone(),
-            changes: Arc::clone(&req.changes),
-            permissions_preapproved: req.permissions_preapproved,
-        }
-    }
-
     fn file_system_sandbox_context_for_attempt(
         req: &ApplyPatchRequest,
         attempt: &SandboxAttempt<'_>,
@@ -97,28 +99,20 @@ impl ApplyPatchRuntime {
             req.additional_permissions.as_ref(),
         );
         Some(FileSystemSandboxContext {
-            permissions: permissions.into(),
-            cwd: Some(attempt.sandbox_cwd.clone()),
+            sandbox_override: attempt.sandbox_override,
+            permissions,
+            cwd: attempt.sandbox_cwd.clone(),
             workspace_roots: attempt.workspace_roots.to_vec(),
             user_home_dir: req.turn_environment.user_home_dir.clone(),
             temporary_directories: None,
-            windows_sandbox_level: executor_windows_sandbox_level(
+            windows_sandbox_selection: executor_windows_sandbox_selection(
+                attempt.windows_sandbox_type,
                 attempt.windows_sandbox_level,
                 attempt.sandbox_cwd,
             ),
-            windows_sandbox_private_desktop: attempt.windows_sandbox_private_desktop,
             windows_sandbox_proxy_settings_mode: None,
             use_legacy_landlock: attempt.use_legacy_landlock,
         })
-    }
-}
-
-impl Sandboxable for ApplyPatchRuntime {
-    fn sandbox_preference(&self) -> SandboxablePreference {
-        SandboxablePreference::Auto
-    }
-    fn escalate_on_failure(&self) -> bool {
-        true
     }
 }
 
@@ -128,7 +122,7 @@ impl Approvable<ApplyPatchRequest> for ApplyPatchRuntime {
         req: &ApplyPatchRequest,
         call_id: &str,
     ) -> std::io::Result<ApprovalAction> {
-        Ok(ApplyPatchRuntime::build_approval_action(req, call_id))
+        Ok(req.approval_action(call_id))
     }
 
     fn wants_no_sandbox_approval(&self, policy: AskForApproval) -> bool {
@@ -158,36 +152,43 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
     }
 
     fn uses_executor_managed_process_sandbox(&self, req: &ApplyPatchRequest) -> bool {
-        req.turn_environment.environment.is_remote()
+        req.turn_environment.environment().is_remote()
     }
 
     fn sandbox_cwd<'a>(&self, req: &'a ApplyPatchRequest) -> Option<&'a PathUri> {
-        Some(&req.action.cwd)
+        Some(req.turn_environment.cwd())
     }
 
     async fn run(
         &mut self,
         req: &ApplyPatchRequest,
         attempt: &SandboxAttempt<'_>,
-        _ctx: &ToolCtx,
+        ctx: &ToolCtx,
     ) -> Result<ApplyPatchRuntimeOutput, ToolError> {
         let started_at = Instant::now();
-        let fs = req.turn_environment.environment.get_filesystem();
+        let remote = self.uses_executor_managed_process_sandbox(req);
+        let local_backend = if attempt.sandbox_requested && !remote {
+            attempt.manager.select_initial(
+                attempt.permissions,
+                SandboxablePreference::Auto,
+                attempt.windows_sandbox_type,
+                attempt.enforce_managed_network,
+            )
+        } else {
+            SandboxType::None
+        };
+        if !remote {
+            ensure_native_sandbox(attempt.sandbox_override, local_backend)?;
+        }
+        let fs = req.turn_environment.environment().get_filesystem();
         let sandbox = Self::file_system_sandbox_context_for_attempt(req, attempt);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let result = codex_apply_patch::apply_patch_with_options(
             &req.action.patch,
             ApplyPatchOptions {
-                update_file_mode: req.action.update_file_mode(),
                 // Only reject links when an otherwise-required sandbox was bypassed.
-                // Executor-managed sandboxes can have SandboxType::None.
-                follow_symlinks: attempt.sandbox_requested
-                    || !attempt.manager.should_sandbox(
-                        attempt.permissions,
-                        self.sandbox_preference(),
-                        attempt.enforce_managed_network,
-                    ),
+                follow_symlinks: !attempt.is_escalated(),
             },
             &req.action.cwd,
             &mut stdout,
@@ -198,33 +199,51 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
         .await;
         let stdout = String::from_utf8_lossy(&stdout).into_owned();
         let stderr = String::from_utf8_lossy(&stderr).into_owned();
-        let failed = result.is_err();
-        let exit_code = if failed { 1 } else { 0 };
-        let delta = match result {
-            Ok(delta) => delta,
-            Err(failure) => failure.into_parts().1,
+        let (exit_code, delta) = match result {
+            Ok(delta) => (0, delta),
+            Err(failure) => (1, failure.into_parts().1),
         };
+        // Count committed paths, including changes made before a later patch failure.
+        for change in delta.changes() {
+            let move_path = match &change.change {
+                AppliedPatchFileChange::Update { move_path, .. } => move_path.as_ref(),
+                AppliedPatchFileChange::Add { .. } | AppliedPatchFileChange::Delete { .. } => None,
+            };
+            for path in
+                std::iter::once(&change.path).chain(move_path.filter(|path| *path != &change.path))
+            {
+                if let Some(filename @ ("agents.md" | "agents.override.md")) = path
+                    .basename()
+                    .map(|name| name.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    ctx.step_context.session_telemetry.counter(
+                        "codex.agents_md.edit",
+                        /*inc*/ 1,
+                        &[("filename", filename)],
+                    );
+                }
+            }
+        }
         self.committed_delta.append(delta);
         let output = ExecToolCallOutput {
             exit_code,
-            stdout: StreamOutput::new(stdout.clone()),
-            stderr: StreamOutput::new(stderr.clone()),
             aggregated_output: StreamOutput::new(format!("{stdout}{stderr}")),
+            stdout: StreamOutput::new(stdout),
+            stderr: StreamOutput::new(stderr),
             duration: started_at.elapsed(),
             timed_out: false,
         };
-        let sandbox_denied = failed
-            && if attempt.sandbox == SandboxType::None {
-                attempt.sandbox_requested && is_likely_executor_managed_sandbox_denied(&output)
-            } else {
-                is_likely_sandbox_denied(attempt.sandbox, &output)
-            };
-        if sandbox_denied {
+        let sandbox_denied = if local_backend == SandboxType::None {
             // TODO(iceweasel): Report executor filesystem sandbox backends like process/start so
             // executor-managed apply_patch denials can emit backend-specific violation telemetry.
-            if attempt.sandbox != SandboxType::None {
-                record_filesystem_sandbox_violation(attempt.sandbox, &output);
-            }
+            attempt.sandbox_requested && is_likely_executor_managed_sandbox_denied(&output)
+        } else {
+            SandboxDenial::detect(local_backend, &output)
+                .inspect(SandboxDenial::record)
+                .is_some()
+        };
+        if sandbox_denied {
             return Err(ToolError::Codex(CodexErr::Sandbox(SandboxErr::Denied {
                 output: Box::new(output),
                 network_policy_decision: None,

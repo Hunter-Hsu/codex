@@ -1,59 +1,47 @@
 use codex_extension_api::ConversationHistorySnapshot;
-use codex_guardian_context::Budgeted;
+use codex_guardian_context::AudioTranscript;
 use codex_guardian_context::CollectedContext;
-use codex_guardian_context::ContextPresentation;
 use codex_guardian_context::ContextProfile;
-#[cfg(test)]
-use codex_guardian_context::ConversationTranscriptEntry;
 use codex_guardian_context::GuardianRootMessage;
-use codex_guardian_context::PermissionContext;
-use codex_guardian_context::PlannedAction;
-use codex_guardian_context::PlannedActionKind;
 use codex_guardian_context::SectionError;
 use codex_guardian_context::SectionHistory;
+use codex_guardian_context::SectionHistoryItem;
 use codex_guardian_context::SectionInput;
+use codex_guardian_context::SelectedExecOutputPredicate;
+#[cfg(test)]
+pub(crate) use codex_guardian_context::TranscriptCursor as GuardianTranscriptCursor;
+pub(crate) use codex_guardian_context::TranscriptMode as GuardianPromptMode;
 use codex_guardian_context::default_registry;
+#[cfg(test)]
+use codex_guardian_reviewer::GuardianPromptItems;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::user_input::UserInput;
 
-use crate::context::GuardianReviewEvidence;
 use crate::context::NodeReplReviewEvidence;
 use crate::context::NodeReplReviewEvidenceMode;
+use crate::context::is_guardian_context_message;
 use crate::context::node_repl_review_evidence_mode;
-use crate::event_mapping::is_contextual_user_message_content;
 use crate::session::session::Session;
-use codex_utils_output_truncation::TruncationPolicy;
-use codex_utils_output_truncation::approx_bytes_for_tokens;
-use codex_utils_output_truncation::truncate_text;
 
 use super::ApprovalRequestReasons;
 use super::GUARDIAN_MAX_NODE_REPL_TOOL_RESULT_TOKENS;
 use super::GUARDIAN_MAX_TOOL_ENTRY_TOKENS;
 use super::GuardianApprovalRequest;
 use super::GuardianReviewContext;
-use super::approval_request::format_guardian_action_pretty;
 
-const GUARDIAN_MAX_APPROVAL_REASON_TOKENS: usize = 512;
-pub(super) const GUARDIAN_TRANSCRIPT_START: &str = ">>> TRANSCRIPT START\n";
+pub(super) use codex_guardian_reviewer::GUARDIAN_TRANSCRIPT_START;
 
-pub(crate) struct GuardianPromptItems {
-    pub(crate) items: Vec<UserInput>,
-    pub(crate) transcript_cursor: GuardianTranscriptCursor,
-    pub(crate) node_repl_evidence_sequence: u64,
-    pub(crate) reviewed_action_truncated: bool,
+impl GuardianReviewContext {
+    pub(super) fn native_agent_history_enabled(&self) -> bool {
+        let turn = self.turn();
+        turn.config.guardian_native_multi_agent_history_enabled()
+            && turn.multi_agent_version.uses_v2_runtime()
+    }
 }
 
-/// Points to the end of the transcript that the guardian has already reviewed.
-/// The saved count is only reusable when `parent_history_version` still matches.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct GuardianTranscriptCursor {
-    pub(crate) parent_history_version: u64,
-    pub(crate) transcript_entry_count: usize,
-}
-
-pub(crate) enum GuardianPromptMode {
-    Full,
-    Delta { cursor: GuardianTranscriptCursor },
+/// Selects transcript evidence using the checkpoint already loaded by the reviewer.
+pub(crate) enum GuardianTranscriptHistory<'a> {
+    Retained(&'a dyn ConversationHistorySnapshot),
+    LoadedParentCheckpoint(&'a dyn ConversationHistorySnapshot),
 }
 
 /// Builds the guardian user content items from:
@@ -71,32 +59,92 @@ pub(crate) async fn build_guardian_prompt_items(
     request: GuardianApprovalRequest,
     mode: GuardianPromptMode,
 ) -> anyhow::Result<GuardianPromptItems> {
-    build_guardian_prompt_items_with_parent_turn(
+    let collected = collect_guardian_prompt_items_with_parent_turn(
         session,
-        session.conversation_history_snapshot().await.as_ref(),
+        GuardianTranscriptHistory::Retained(session.conversation_history_snapshot().await.as_ref()),
         /*parent_context*/ None,
         ApprovalRequestReasons {
             approval: None,
             retry: retry_reason,
         },
         request,
-        mode,
+        /*is_selected_exec_output*/ None,
         /*reviewed_node_repl_evidence_sequence*/ 0,
     )
-    .await
+    .await?;
+    codex_guardian_reviewer::compose_guardian_prompt(
+        collected.sections,
+        &collected.profile,
+        mode,
+        collected.history_version,
+        &collected.session_id,
+        collected.node_repl_evidence_sequence,
+    )
 }
 
-pub(crate) async fn build_guardian_prompt_items_with_parent_turn(
+/// Captured request sources and host cursor facts, before request-size preparation.
+pub(super) struct CollectedGuardianPrompt {
+    pub(super) sections: CollectedContext,
+    pub(super) profile: ContextProfile,
+    pub(super) history_version: u64,
+    pub(super) session_id: String,
+    pub(super) node_repl_evidence_sequence: u64,
+}
+
+pub(super) fn planned_action(
+    request: &GuardianApprovalRequest,
+    reason: Option<String>,
+    context: Option<&GuardianReviewContext>,
+    elastic: Option<&codex_guardian_context::ElasticBudgetConfig>,
+) -> anyhow::Result<codex_guardian_context::PlannedAction> {
+    use codex_guardian_context::PlannedActionKind;
+    use codex_guardian_reviewer::build_guardian_planned_action;
+
+    let Some(call) = context.and_then(|c| c.encrypted_mcp_call.as_ref()) else {
+        return build_guardian_planned_action(
+            request,
+            reason,
+            context.and_then(|c| c.enclosing_invocation_id.as_deref()),
+            elastic,
+        );
+    };
+    // Keep MCP account and permission context. Deliver arguments only on the native item.
+    let mut metadata = request.clone();
+    let GuardianApprovalRequest::McpToolCall { arguments, .. } = &mut metadata else {
+        anyhow::bail!("Encrypted review requires an MCP action");
+    };
+    *arguments = None;
+    let mut action = build_guardian_planned_action(
+        &metadata, reason, /*enclosing_invocation_id*/ None, elastic,
+    )?;
+    let PlannedActionKind::Command { json } = action.kind else {
+        anyhow::bail!("Missing MCP action metadata");
+    };
+    action.kind = PlannedActionKind::EncryptedMcp {
+        call: Box::new(call.call.as_ref().clone()),
+        metadata: json,
+    };
+    Ok(action)
+}
+
+pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
     session: &Session,
-    history: &dyn ConversationHistorySnapshot,
+    transcript_history: GuardianTranscriptHistory<'_>,
     parent_context: Option<&GuardianReviewContext>,
     reasons: ApprovalRequestReasons,
     request: GuardianApprovalRequest,
-    mode: GuardianPromptMode,
+    is_selected_exec_output: Option<&SelectedExecOutputPredicate<'_>>,
     reviewed_node_repl_evidence_sequence: u64,
-) -> anyhow::Result<GuardianPromptItems> {
+) -> anyhow::Result<CollectedGuardianPrompt> {
+    let (history, use_parent_checkpoint) = match transcript_history {
+        GuardianTranscriptHistory::Retained(history) => (history, false),
+        GuardianTranscriptHistory::LoadedParentCheckpoint(history) => (history, true),
+    };
+    super::permissions::check_environment_id(request.target_environment_id())?;
     let evidence_mode = parent_context
-        .map(|context| node_repl_review_evidence_mode(context.turn()))
+        .map(|context| {
+            node_repl_review_evidence_mode(&context.turn().config.features, &context.model_info)
+        })
         .unwrap_or(NodeReplReviewEvidenceMode::Disabled);
     let node_repl_transcripts_enabled = evidence_mode != NodeReplReviewEvidenceMode::Disabled;
     let node_repl_result_token_limit = if node_repl_transcripts_enabled {
@@ -104,41 +152,27 @@ pub(crate) async fn build_guardian_prompt_items_with_parent_turn(
     } else {
         GUARDIAN_MAX_TOOL_ENTRY_TOKENS
     };
+    let config = session.get_config().await;
     let root_authorization = session
-        .services
-        .agent_control
-        .root_user_authorization(session.thread_id)
-        .await
-        .map(|snapshot| snapshot.messages);
-    let trusted_user_inputs = session
-        .services
-        .thread_extension_data
-        .get_or_init(GuardianReviewEvidence::default)
-        .user_input_snapshot(history)
-        .fragments;
-    let planned_action_json = format_guardian_action_pretty(&request)?;
-    let planned_action = PlannedAction {
-        json: planned_action_json.text,
-        kind: match &request {
-            GuardianApprovalRequest::NetworkAccess { trigger, .. } => PlannedActionKind::Network {
-                has_trigger: trigger.is_some(),
-            },
-            GuardianApprovalRequest::WriteStdin { .. } => PlannedActionKind::TerminalInput,
-            #[cfg(unix)]
-            GuardianApprovalRequest::Execve { .. } => PlannedActionKind::Command,
-            GuardianApprovalRequest::ExecCommand { .. }
-            | GuardianApprovalRequest::ApplyPatch { .. }
-            | GuardianApprovalRequest::McpToolCall { .. }
-            | GuardianApprovalRequest::RequestPermissions { .. } => PlannedActionKind::Command,
-        },
-        reason: reasons.retry.or(reasons.approval).map(|reason| {
-            truncate_text(
-                &reason,
-                TruncationPolicy::Tokens(GUARDIAN_MAX_APPROVAL_REASON_TOKENS),
-            )
-        }),
-    };
-    let permissions = parent_context.map(parent_turn_permissions);
+        .guardian_root_snapshot()
+        .await?
+        .and_then(|snapshot| snapshot.request_candidates);
+    let budget_config = parent_context.map_or(&config, |context| &context.turn().config);
+    let budgeting = budget_config.guardian_context_budgeting();
+    let retained_context = history
+        .retained_context()
+        .map(|context| budgeting.retained_message_view(context));
+    let trusted_user_inputs = retained_context
+        .as_deref()
+        .map(codex_guardian_context::collect_verified_answer_candidates)
+        .unwrap_or_default();
+    let planned_action = planned_action(
+        &request,
+        reasons.retry.or(reasons.approval),
+        parent_context,
+        budget_config.guardian_sync_elastic_budget.as_ref(),
+    )?;
+    let permissions = super::permissions::for_request(&request, parent_context)?;
     let node_repl_snapshot = if node_repl_transcripts_enabled {
         session
             .services
@@ -156,136 +190,59 @@ pub(crate) async fn build_guardian_prompt_items_with_parent_turn(
         .map_or(reviewed_node_repl_evidence_sequence, |snapshot| {
             snapshot.sequence
         });
-    let sections = collect_guardian_context(
-        &GuardianReviewHistory(history),
-        node_repl_result_token_limit,
-        root_authorization.as_deref().unwrap_or_default(),
-        &trusted_user_inputs,
-        Some(&planned_action),
-        permissions.as_ref(),
-        node_repl_context.as_ref(),
-    )?;
-    let transcript_entries = sections.transcript_entries();
-    let transcript_cursor = GuardianTranscriptCursor {
-        parent_history_version: history.review_history_version(),
-        transcript_entry_count: transcript_entries.len(),
+    let mut profile = ContextProfile::synchronous();
+    profile.transcript.entry_limits.node_repl_output_tokens = node_repl_result_token_limit;
+    let native_agent_history_enabled =
+        parent_context.is_some_and(GuardianReviewContext::native_agent_history_enabled);
+    profile.transcript.options.native_multi_agent_namespace =
+        native_agent_history_enabled.then(|| {
+            config
+                .multi_agent_v2
+                .tool_namespace
+                .clone()
+                .filter(|namespace| !namespace.is_empty())
+                .unwrap_or_else(|| "functions".to_owned())
+        });
+    profile.transcript.options.frame_native_agent_actions = native_agent_history_enabled;
+    profile.transcript_format = match parent_context {
+        Some(context) => context.turn().config.guardian_transcript_mode,
+        None => config.guardian_transcript_mode,
     };
-
-    let prompt_shape = match mode {
-        GuardianPromptMode::Full => GuardianPromptShape::Full,
-        GuardianPromptMode::Delta { cursor } => {
-            if cursor.parent_history_version == transcript_cursor.parent_history_version
-                && cursor.transcript_entry_count <= transcript_cursor.transcript_entry_count
-            {
-                GuardianPromptShape::Delta {
-                    already_seen_entry_count: cursor.transcript_entry_count,
-                }
-            } else {
-                GuardianPromptShape::Full
-            }
-        }
-    };
-    let session_id = session.thread_id.to_string();
-    let (transcript_entries, offset, placeholder, presentation) = match prompt_shape {
-        GuardianPromptShape::Full => (
-            transcript_entries,
-            0,
-            "<no retained transcript entries>",
-            ContextPresentation::SyncFull {
-                session_id: &session_id,
-            },
-        ),
-        GuardianPromptShape::Delta {
-            already_seen_entry_count,
-        } => (
-            &transcript_entries[already_seen_entry_count..],
-            already_seen_entry_count,
-            "<no retained transcript delta entries>",
-            ContextPresentation::SyncDelta {
-                session_id: &session_id,
-            },
-        ),
-    };
-    let profile = ContextProfile::synchronous();
-    let mut transcript = profile.render_transcript(transcript_entries, offset);
-    if transcript_entries.is_empty() {
-        transcript
-            .items
-            .push(Budgeted::required(placeholder.to_owned()));
-    }
-    let context = sections.compose(presentation, transcript)?;
-    for (section, cost) in context.section_costs() {
-        for (measurement, value) in cost.measurements() {
-            session
-                .services
-                .session_telemetry
-                .histogram_with_boundaries(
-                    codex_guardian_context::SECTION_COST_METRIC,
-                    i64::try_from(value).unwrap_or(i64::MAX),
-                    codex_guardian_context::SECTION_COST_BOUNDARIES,
-                    &[
-                        ("target", "sync"),
-                        ("section", section),
-                        ("measurement", measurement),
-                    ],
-                );
-        }
-    }
-    let items = context.into_user_inputs()?;
-    Ok(GuardianPromptItems {
-        items,
-        transcript_cursor,
+    let recorded_root = parent_context
+        .and_then(|context| context.root_evidence.as_deref())
+        .map(super::recorded_tool_call::root_messages)
+        .unwrap_or_default();
+    let sections = collect_guardian_context(SectionInput {
+        target: profile.target,
+        history: &GuardianReviewHistory {
+            history,
+            retained_context: retained_context.as_deref(),
+            use_parent_checkpoint,
+        },
+        transcript: &profile.transcript,
+        is_selected_exec_output,
+        root_conversation: &recorded_root,
+        root_conversation_candidates: root_authorization.as_ref(),
+        trusted_user_answers: &trusted_user_inputs,
+        planned_action: Some(&planned_action),
+        permissions: permissions.as_ref(),
+        previous_reviews: None,
+        trusted_tool: None,
+        trusted_skill_paths: &[],
+        images: None,
+        node_repl: node_repl_context.as_ref(),
+    })?;
+    Ok(CollectedGuardianPrompt {
+        sections,
+        profile,
+        history_version: if use_parent_checkpoint {
+            history.history_version()
+        } else {
+            history.review_history_version()
+        },
+        session_id: session.thread_id.to_string(),
         node_repl_evidence_sequence,
-        reviewed_action_truncated: planned_action_json.truncated,
     })
-}
-
-fn parent_turn_permissions(context: &GuardianReviewContext) -> PermissionContext {
-    let turn = context.turn();
-    let environment = context.environments().primary();
-    #[allow(deprecated)]
-    let cwd = environment
-        .and_then(|environment| environment.cwd().to_abs_path().ok())
-        .unwrap_or_else(|| turn.cwd.clone());
-    let permission_profile = context
-        .environments()
-        .permission_profile_or_else(|| turn.permission_profile());
-    let file_system_policy = permission_profile.file_system_sandbox_policy();
-    PermissionContext {
-        denied_paths: file_system_policy
-            .get_unreadable_roots_with_cwd(&cwd)
-            .into_iter()
-            .map(|root| root.to_string_lossy().into_owned())
-            .collect(),
-        denied_globs: file_system_policy.get_unreadable_globs_with_cwd(&cwd),
-    }
-}
-
-enum GuardianPromptShape {
-    Full,
-    Delta { already_seen_entry_count: usize },
-}
-
-/// Exercises the sync profile through the host's existing transcript tests.
-#[cfg(test)]
-pub(crate) fn render_guardian_transcript_entries(
-    entries: &[ConversationTranscriptEntry],
-) -> (Vec<String>, Option<String>) {
-    let mut transcript =
-        ContextProfile::synchronous().render_transcript(entries, /*entry_number_offset*/ 0);
-    if entries.is_empty() {
-        transcript.items.push(Budgeted::required(
-            "<no retained transcript entries>".to_owned(),
-        ));
-    }
-    (
-        transcript
-            .items
-            .into_iter()
-            .map(|item| item.content)
-            .collect(),
-        transcript.omission_note,
-    )
 }
 
 /// Retains the human-readable conversation plus recent tool call / result
@@ -296,97 +253,109 @@ pub(crate) fn render_guardian_transcript_entries(
 /// Keep both tool calls and tool results here. The reviewer often needs the
 /// agent's exact queried path / arguments as well as the returned evidence to
 /// decide whether the pending approval is justified.
-/// Per-entry truncation happens during collection, using the current review's
-/// Node REPL cap; the cursor still counts every non-empty evidence entry.
+/// Per-entry truncation happens in sync preparation after cursor selection.
+/// The cursor counts every non-empty evidence entry.
 pub(super) fn collect_guardian_context(
-    history: &dyn SectionHistory,
-    node_repl_result_token_limit: usize,
-    root_conversation: &[GuardianRootMessage],
-    trusted_user_answers: &[String],
-    planned_action: Option<&PlannedAction>,
-    permissions: Option<&PermissionContext>,
-    node_repl: Option<&codex_guardian_context::NodeReplContext<'_>>,
+    input: SectionInput<'_>,
 ) -> Result<CollectedContext, SectionError> {
-    let mut profile = ContextProfile::synchronous();
-    profile.transcript.entry_limits.node_repl_output_tokens = node_repl_result_token_limit;
     default_registry().prepare(&SectionInput {
-        target: profile.target,
-        history: &FilteredGuardianHistory(history),
-        transcript: &profile.transcript,
-        root_conversation,
-        trusted_user_answers,
-        planned_action,
-        permissions,
-        previous_reviews: None,
-        trusted_tool: None,
-        trusted_skill_paths: &[],
-        images: None,
-        node_repl,
+        history: &FilteredGuardianHistory(input.history),
+        ..input
     })
 }
 
-struct GuardianReviewHistory<'a>(&'a dyn ConversationHistorySnapshot);
+struct GuardianReviewHistory<'a> {
+    history: &'a dyn ConversationHistorySnapshot,
+    retained_context: Option<&'a codex_history::RetainedContext>,
+    use_parent_checkpoint: bool,
+}
 
 impl SectionHistory for GuardianReviewHistory<'_> {
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        item: &'a ResponseItem,
+        metadata: Option<&'a codex_history::CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
+        self.history.audio_transcripts_for(item, metadata)
+    }
+
     fn retained_context(&self) -> Option<&codex_history::RetainedContext> {
-        self.0.retained_context()
+        self.retained_context
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        self.0.review_items()
+        Box::new(self.items_with_sources().map(|(item, _, _)| item))
+    }
+
+    fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
+        if self.use_parent_checkpoint && !self.history.uses_parent_context_for_review() {
+            // The checkpoint replaces the legacy backup. Preserve the current
+            // parent window without claiming complete legacy source metadata.
+            Box::new(
+                self.history
+                    .items_with_metadata()
+                    .map(|(item, metadata)| (item, None, metadata)),
+            )
+        } else {
+            self.history.review_items_with_sources()
+        }
+    }
+
+    fn render_original_assistant(
+        &self,
+        message: &codex_history::RetainedUserMessage,
+    ) -> Option<GuardianRootMessage> {
+        crate::context::render_original_assistant_context(message)
+            .map(GuardianRootMessage::Assistant)
+    }
+
+    fn render_retained_assistant(
+        &self,
+        message: &codex_history::RetainedUserMessage,
+    ) -> Option<GuardianRootMessage> {
+        crate::context::render_retained_assistant_context(message)
+            .map(GuardianRootMessage::Assistant)
     }
 }
 
 struct FilteredGuardianHistory<'a>(&'a dyn SectionHistory);
 
 impl SectionHistory for FilteredGuardianHistory<'_> {
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        item: &'a ResponseItem,
+        metadata: Option<&'a codex_history::CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
+        self.0.audio_transcripts_for(item, metadata)
+    }
+
+    fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
+        Box::new(
+            self.0
+                .items_with_sources()
+                .filter(|(item, _, _)| !is_guardian_context_message(item)),
+        )
+    }
+
     fn retained_context(&self) -> Option<&codex_history::RetainedContext> {
         self.0.retained_context()
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.0.items().filter(|item| {
-            !matches!(
-                item,
-                ResponseItem::Message { role, content, .. }
-                    if role == "user" && is_contextual_user_message_content(content)
-            )
-        }))
+        Box::new(self.items_with_sources().map(|(item, _, _)| item))
     }
-}
 
-pub(crate) fn guardian_truncate_text(content: &str, token_cap: usize) -> (String, bool) {
-    (
-        codex_guardian_context::truncate_text(content, token_cap),
-        content.len() > approx_bytes_for_tokens(token_cap),
-    )
-}
+    fn render_original_assistant(
+        &self,
+        message: &codex_history::RetainedUserMessage,
+    ) -> Option<GuardianRootMessage> {
+        self.0.render_original_assistant(message)
+    }
 
-use super::assessment::guardian_output_contract_prompt;
-pub use super::assessment::parse_guardian_assessment;
-
-pub(crate) const BUNDLED_GUARDIAN_POLICY: &str = include_str!("../../assets/guardian/policy.md");
-pub(crate) const BUNDLED_GUARDIAN_POLICY_TEMPLATE: &str =
-    include_str!("../../assets/guardian/policy_template.md");
-const TENANT_POLICY_CONFIG_PLACEHOLDER: &str = "{{ tenant_policy_config }}";
-
-/// Guardian policy prompt.
-///
-/// Keep the bundled fallback in a dedicated markdown file so reviewers can
-/// audit prompt changes directly without diffing through code. The output
-/// contract is appended from code so it stays near `guardian_output_schema()`.
-///
-/// The template is intentionally separated from the default tenant policy
-/// configuration so workspace-managed overrides can keep the configurable
-/// section narrower than the full policy.
-pub(super) fn guardian_policy_prompt_with_config_and_template(
-    tenant_policy_config: &str,
-    policy_template: &str,
-) -> String {
-    let template = policy_template.trim_end();
-    let prompt = template.replace(
-        TENANT_POLICY_CONFIG_PLACEHOLDER,
-        tenant_policy_config.trim(),
-    );
-    format!("{prompt}\n\n{}\n", guardian_output_contract_prompt())
+    fn render_retained_assistant(
+        &self,
+        message: &codex_history::RetainedUserMessage,
+    ) -> Option<GuardianRootMessage> {
+        self.0.render_retained_assistant(message)
+    }
 }

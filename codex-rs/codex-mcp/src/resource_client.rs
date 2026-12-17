@@ -15,6 +15,7 @@ use rmcp::model::ReadResourceRequestParams;
 use rmcp::model::ServerResult;
 use rmcp::service::ServiceError;
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -24,6 +25,7 @@ use tokio::sync::watch;
 use crate::McpEventStreamOpener;
 use crate::McpRuntime;
 use crate::connection_manager::McpConnectionSet;
+use crate::connection_manager::McpServerConnection;
 use crate::mcp::CODEX_APPS_MCP_SERVER_NAME;
 
 /// One page of resources returned by an MCP server.
@@ -33,6 +35,18 @@ pub struct McpResourcePage {
     pub resources: Vec<Resource>,
     /// Opaque cursor to supply when requesting the next page.
     pub next_cursor: Option<String>,
+}
+
+/// Parameters for one Codex Apps resource page.
+///
+/// Keep `mime_type` when requesting a continuation page: the server applies
+/// the filter to each request separately.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAppsResourceListParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    pub mime_type: String,
 }
 
 /// Contents returned after reading one MCP resource.
@@ -187,6 +201,43 @@ impl PartialEq for McpResourceClientCacheKey {
 
 impl Eq for McpResourceClientCacheKey {}
 
+/// Identity of one server's resource cache across MCP runtime publications.
+///
+/// Survives publications that reuse the same connection until resource caches are explicitly
+/// invalidated. The key does not keep superseded connections alive.
+#[derive(Clone)]
+pub struct McpResourceServerCacheKey {
+    pub(crate) connection: Weak<McpServerConnection>,
+    pub(crate) generation: u64,
+}
+
+impl PartialEq for McpResourceServerCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.connection.ptr_eq(&other.connection) && self.generation == other.generation
+    }
+}
+
+impl Eq for McpResourceServerCacheKey {}
+
+/// Opaque auth scope and server availability, independent of connection-set rebuilds.
+/// This is for fixed, host-owned sources; it does not fingerprint arbitrary server config.
+#[derive(Clone)]
+pub struct McpResourceClientAuthKey {
+    pub(crate) generation: Arc<()>,
+    pub(crate) server: String,
+    pub(crate) available: bool,
+}
+
+impl PartialEq for McpResourceClientAuthKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.generation, &other.generation)
+            && self.server == other.server
+            && self.available == other.available
+    }
+}
+
+impl Eq for McpResourceClientAuthKey {}
+
 impl std::fmt::Debug for McpResourceClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -206,6 +257,17 @@ impl McpResourceClient {
         McpResourceClientCacheKey(Arc::downgrade(&self.runtime.latest_connections()))
     }
 
+    /// Returns a server's resource cache identity without starting its connection.
+    pub fn server_cache_key(&self, server: &str) -> Option<McpResourceServerCacheKey> {
+        self.runtime.resource_cache_key(server)
+    }
+
+    /// Tracks published auth and source availability without invalidating on unrelated
+    /// environment changes. This key contains no credentials.
+    pub fn auth_cache_key_for_server(&self, server: &str) -> McpResourceClientAuthKey {
+        self.runtime.auth_cache_key_for_server(server)
+    }
+
     /// Returns whether this client can address the named server.
     ///
     /// This does not wait for server startup.
@@ -221,11 +283,55 @@ impl McpResourceClient {
     ) -> Result<McpResourcePage> {
         let params =
             cursor.map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
-        let result = self
-            .runtime
-            .latest_connections()
-            .list_resources(server, params)
-            .await?;
+        let connections = self.runtime.latest_connections();
+        let key = connections
+            .resolve_server_name(server)
+            .ok_or_else(|| anyhow!("unknown MCP server '{server}'"))?;
+        let result = connections.list_resources(key, params).await?;
+        let resources = result
+            .resources
+            .into_iter()
+            .map(resource_from_rmcp)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(McpResourcePage {
+            resources,
+            next_cursor: result.next_cursor,
+        })
+    }
+
+    /// Lists one Codex Apps resource page using plugin-service's top-level `mimeType` parameter.
+    pub async fn list_codex_apps_resources(
+        &self,
+        params: CodexAppsResourceListParams,
+    ) -> Result<McpResourcePage> {
+        let catalog = matches!(params.mime_type.as_str(), "mcp/plugin" | "mcp/skill");
+        let params = serde_json::to_value(params)
+            .context("failed to serialize Codex Apps resource params")?;
+        let connections = self.runtime.latest_host_owned_codex_apps_connections()?;
+        let list = async move |client: Arc<RmcpClient>, timeout| {
+            client
+                .send_custom_request_with_timeout("resources/list", Some(params), timeout)
+                .await
+                .context("resources/list failed for `codex_apps`")
+        };
+        let result =
+            if catalog && let Some((connection, timeout)) = connections.early_apps_discovery() {
+                connection
+                    .with_early_apps_client(&self.runtime, timeout, list)
+                    .await?
+            } else {
+                let (managed, timeout) = connections
+                    .client_by_name(CODEX_APPS_MCP_SERVER_NAME)
+                    .await?;
+                list(managed.client, timeout).await?
+            };
+        let result = match result {
+            ServerResult::ListResourcesResult(result) => result,
+            ServerResult::CustomResult(result) => result
+                .result_as::<rmcp::model::ListResourcesResult>()
+                .context("resources/list returned invalid resources")?,
+            _ => return Err(anyhow!("resources/list returned an unexpected MCP result")),
+        };
         let resources = result
             .resources
             .into_iter()
@@ -242,8 +348,7 @@ impl McpResourceClient {
         let params = ReadResourceRequestParams::new(uri.to_string());
         let result = self
             .runtime
-            .latest_connections()
-            .read_resource(server, params)
+            .latest_read_resource(server, /*environment_id*/ None, params)
             .await?;
         let contents = result
             .contents

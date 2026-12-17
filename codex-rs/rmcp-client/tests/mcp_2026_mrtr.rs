@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -9,7 +10,9 @@ use codex_rmcp_client::Elicitation;
 use codex_rmcp_client::ElicitationAction;
 use codex_rmcp_client::ElicitationResponse;
 use codex_rmcp_client::McpProtocolMode;
+use codex_rmcp_client::McpRequestHookProvider;
 use codex_rmcp_client::RmcpClient;
+use codex_rmcp_client::SendElicitation;
 use futures::FutureExt;
 use pretty_assertions::assert_eq;
 use rmcp::model::ClientCapabilities;
@@ -33,6 +36,11 @@ use wiremock::matchers::path;
 
 const MODERN_VERSION: &str = "2026-07-28";
 const OPAQUE_STATE: &str = " opaque/\u{2603}/=?base64?literal?=\n";
+
+#[path = "mcp_2026_mrtr/native_verification_tests.rs"]
+mod native_verification;
+#[path = "mcp_2026_mrtr/tasks.rs"]
+mod tasks;
 
 fn discover_response(body: &Value) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({
@@ -102,17 +110,29 @@ async fn create_client(
     server: &MockServer,
     elicitation_modes: Arc<Mutex<Vec<String>>>,
 ) -> anyhow::Result<RmcpClient> {
-    let client = RmcpClient::new_streamable_http_client_with_protocol_mode(
+    create_client_with_hook(server, elicitation_modes, /*hook*/ None).await
+}
+
+async fn create_client_with_hook(
+    server: &MockServer,
+    elicitation_modes: Arc<Mutex<Vec<String>>>,
+    hook: Option<McpRequestHookProvider>,
+) -> anyhow::Result<RmcpClient> {
+    let client = RmcpClient::new_streamable_http_client_with_protocol_mode_and_redirect_mode(
         "mrtr-test",
         &format!("{}/mcp", server.uri()),
         /*bearer_token*/ None,
         /*http_headers*/ None,
         /*env_http_headers*/ None,
+        /*oauth_config*/ None,
         OAuthCredentialsStoreMode::File,
         AuthKeyringBackendKind::default(),
         Environment::default_for_tests().get_http_client(),
         /*auth_provider*/ None,
         McpProtocolMode::V20260728,
+        codex_rmcp_client::StreamableHttpRedirectMode::Legacy,
+        codex_rmcp_client::McpOAuthRefreshMode::Legacy,
+        hook,
     )
     .await?;
 
@@ -130,10 +150,9 @@ async fn create_client(
             )
             .with_protocol_version(ProtocolVersion::V_2025_06_18),
             Some(Duration::from_secs(5)),
-            Box::new(move |request_id, request| {
+            Box::new(move |_, request| {
                 let elicitation_modes = Arc::clone(&elicitation_modes);
                 async move {
-                    assert_eq!(request_id.to_string(), "confirmation");
                     let Elicitation::Mcp(request) = request else {
                         anyhow::bail!("MRTR input must be a standard MCP elicitation");
                     };
@@ -216,12 +235,10 @@ async fn modern_sse_input_required_preserves_response_metadata() -> anyhow::Resu
 }
 
 #[tokio::test]
-async fn modern_tool_mrtr_drives_form_and_url_elicitation_and_preserves_metadata()
+async fn modern_tool_mrtr_routes_concurrent_inputs_to_their_callers_and_preserves_metadata()
 -> anyhow::Result<()> {
     for mode in ["form", "url"] {
         let server = MockServer::start().await;
-        let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let recorded = Arc::clone(&calls);
 
         Mock::given(method("POST"))
             .and(path("/mcp"))
@@ -230,11 +247,7 @@ async fn modern_tool_mrtr_drives_form_and_url_elicitation_and_preserves_metadata
                 match body["method"].as_str() {
                     Some("server/discover") => discover_response(&body),
                     Some("tools/call") => {
-                        recorded.lock().expect("requests lock").push(body.clone());
-                        assert_eq!(
-                            body.pointer("/params/_meta/requestContext"),
-                            Some(&json!("caller-context"))
-                        );
+                        let caller = body["params"]["_meta"]["requestContext"].clone();
                         assert_eq!(
                             body.pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion"),
                             Some(&json!(MODERN_VERSION))
@@ -266,7 +279,7 @@ async fn modern_tool_mrtr_drives_form_and_url_elicitation_and_preserves_metadata
                                 body.pointer("/params/inputResponses/confirmation"),
                                 Some(&json!({
                                     "action": "accept",
-                                    "content": {"confirmed": true},
+                                    "content": {"confirmed": true, "caller": caller},
                                     "_meta": {"clientContext": "preserved"},
                                 }))
                             );
@@ -282,35 +295,65 @@ async fn modern_tool_mrtr_drives_form_and_url_elicitation_and_preserves_metadata
                     other => panic!("unexpected MRTR request: {other:?}"),
                 }
             })
-            .expect(3)
+            .expect(8)
             .mount(&server)
             .await;
 
-        let elicitation_modes = Arc::new(Mutex::new(Vec::new()));
-        let client = create_client(&server, Arc::clone(&elicitation_modes)).await?;
-        let result = client
-            .call_tool(
+        let client = create_client(&server, Arc::default()).await?;
+        let other_client = create_client(&server, Arc::default()).await?;
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let callers = [
+            (&client, "first"),
+            (&client, "second"),
+            (&other_client, "other connection"),
+        ];
+        let results = futures::future::try_join_all(callers.map(|(client, caller)| {
+            let inputs = Arc::clone(&inputs);
+            let sender: SendElicitation = Box::new(move |id, request| {
+                inputs.lock().unwrap().push((caller, id));
+                let Elicitation::Mcp(request) = request else {
+                    panic!("expected standard MCP input");
+                };
+                let meta = match request {
+                    ElicitRequestParams::FormElicitationParams { meta, .. }
+                    | ElicitRequestParams::UrlElicitationParams { meta, .. } => meta,
+                    _ => panic!("expected form or URL input"),
+                };
+                assert_eq!(
+                    meta.and_then(|meta| meta.get("inputContext").cloned()),
+                    Some(json!("server-context"))
+                );
+                futures::future::ready(Ok(ElicitationResponse {
+                    action: ElicitationAction::Accept,
+                    content: Some(json!({"confirmed": true, "caller": caller})),
+                    meta: Some(json!({"clientContext": "preserved"})),
+                }))
+                .boxed()
+            });
+            client.call_tool_with_elicitation(
                 "confirm".into(),
                 Some(json!({"mode": mode})),
-                Some(json!({"requestContext": "caller-context"})),
+                move |_| Ok(Some(json!({"requestContext": caller}))),
                 Some(Duration::from_secs(5)),
+                Arc::new(sender),
             )
-            .await?;
-        assert_eq!(
-            result.content[0].as_text().map(|text| text.text.as_str()),
-            Some("MRTR completed")
-        );
-        assert_eq!(
-            *elicitation_modes.lock().expect("elicitation lock"),
-            vec![mode]
-        );
+        }))
+        .await?;
+        for result in results {
+            assert_eq!(
+                result.content[0].as_text().map(|text| text.text.as_str()),
+                Some("MRTR completed")
+            );
+        }
 
         {
-            let calls = calls.lock().expect("requests lock");
-            assert_eq!(calls.len(), 2);
-            assert_ne!(calls[0]["id"], calls[1]["id"]);
+            let inputs = inputs.lock().unwrap();
+            assert_eq!(inputs.len(), 3);
+            let ids = inputs.iter().map(|(_, id)| id).collect::<HashSet<_>>();
+            assert_eq!(ids.len(), inputs.len());
         }
         client.shutdown().await;
+        other_client.shutdown().await;
     }
     Ok(())
 }
@@ -374,6 +417,10 @@ async fn modern_tool_mrtr_uses_recovered_protocol_after_legacy_session_expiry() 
                     assert_eq!(
                         body.pointer("/params/_meta/requestContext"),
                         Some(&json!("caller-context"))
+                    );
+                    assert_eq!(
+                        body.pointer("/params/_meta/openai~1readOnly"),
+                        Some(&json!(true))
                     );
                     let attempt = {
                         let mut calls = recorded_calls.lock().expect("requests lock");
@@ -446,12 +493,18 @@ async fn modern_tool_mrtr_uses_recovered_protocol_after_legacy_session_expiry() 
         .await;
 
     let elicitation_modes = Arc::new(Mutex::new(Vec::new()));
-    let client = create_client(&server, Arc::clone(&elicitation_modes)).await?;
+    let client = create_client(&server, Arc::clone(&elicitation_modes))
+        .await?
+        .with_read_only_tools(/*requires_read_only_tools*/ true);
     let result = client
         .call_tool(
             "confirm".into(),
             Some(json!({})),
-            Some(json!({"requestContext": "caller-context"})),
+            |_| {
+                Ok(Some(
+                    json!({"requestContext": "caller-context", "openai/readOnly": false}),
+                ))
+            },
             Some(Duration::from_secs(5)),
         )
         .await?;
@@ -535,11 +588,26 @@ async fn modern_resource_mrtr_retries_with_opaque_request_state() -> anyhow::Res
         .await;
 
     let elicitation_modes = Arc::new(Mutex::new(Vec::new()));
-    let client = create_client(&server, Arc::clone(&elicitation_modes)).await?;
+    let client = create_client(&server, Arc::default()).await?;
+    let observed_modes = Arc::clone(&elicitation_modes);
+    let sender: SendElicitation = Box::new(move |_, request| {
+        assert!(matches!(
+            request,
+            Elicitation::Mcp(ElicitRequestParams::FormElicitationParams { .. })
+        ));
+        observed_modes.lock().unwrap().push("form");
+        futures::future::ready(Ok(ElicitationResponse {
+            action: ElicitationAction::Accept,
+            content: Some(json!({"confirmed": true})),
+            meta: Some(json!({"clientContext": "preserved"})),
+        }))
+        .boxed()
+    });
     let result = client
-        .read_resource(
+        .read_resource_with_elicitation(
             ReadResourceRequestParams::new("memo://requires-confirmation"),
             Some(Duration::from_secs(5)),
+            Arc::new(sender),
         )
         .await?;
     assert_eq!(result.contents.len(), 1);
@@ -630,7 +698,7 @@ async fn modern_tool_mrtr_accepts_sse_discovery_and_metadata_bearing_rounds() ->
         .call_tool(
             "confirm".to_owned(),
             Some(json!({})),
-            /*meta*/ None,
+            |_| Ok(None),
             Some(Duration::from_secs(5)),
         )
         .await?;
@@ -706,7 +774,7 @@ async fn modern_tool_mrtr_preserves_state_only_rounds_without_elicitation() -> a
         .call_tool(
             "state-only".into(),
             Some(json!({})),
-            /*meta*/ None,
+            |_| Ok(None),
             Some(Duration::from_secs(5)),
         )
         .await?;

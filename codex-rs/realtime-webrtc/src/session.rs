@@ -16,11 +16,14 @@ use futures::future::Abortable;
 use tokio::sync::mpsc;
 
 use crate::AudioControls;
+use crate::AudioDeviceSelection;
+use crate::ConnectionError;
 use crate::SessionDescription;
+use crate::VoiceCall;
 use crate::VoiceHost;
 
-// Handshake (5s), runtime initialization (30s), offer gathering (20s), plus overhead.
-const STARTUP_WAIT: Duration = Duration::from_secs(/*secs*/ 60);
+// Handshake (30s), runtime initialization (30s), call and media claims (10s), offer gathering (20s), plus overhead.
+const STARTUP_WAIT: Duration = Duration::from_secs(/*secs*/ 95);
 // An in-flight request (5s), answer (20s), devices (5s), controls (5s), plus overhead.
 const ANSWER_WAIT: Duration = Duration::from_secs(/*secs*/ 40);
 static RUNTIME: Mutex<Option<Arc<tokio::runtime::Runtime>>> = Mutex::new(None);
@@ -37,7 +40,7 @@ enum Command {
 struct State {
     microphone: AtomicU16,
     speaker: AtomicU16,
-    error: Mutex<Option<String>>,
+    error: Mutex<Option<(ConnectionError, String)>>,
 }
 
 struct Owner {
@@ -92,7 +95,11 @@ impl RealtimeWebrtcSession {
     }
 
     /// Called off the UI thread. Cancellation also owns startup before a handle is returned.
-    pub fn start(abort: AbortRegistration) -> Result<StartedRealtimeWebrtcSession> {
+    pub fn start(
+        abort: AbortRegistration,
+        selection: AudioDeviceSelection,
+        call: VoiceCall,
+    ) -> Result<StartedRealtimeWebrtcSession> {
         let package = codex_install_context::InstallContext::current()
             .package_layout
             .clone()
@@ -132,29 +139,43 @@ impl RealtimeWebrtcSession {
         std::thread::Builder::new()
             .name("voice-session".into())
             .spawn(move || {
+                let mut receiver = receiver;
                 let task = async {
-                    let host = VoiceHost::connect(&package, &build_commit)
-                        .await?
-                        .initialize_runtime()
-                        .await?;
-                    let (host, sdp) = host.start_transport().await?;
+                    report_failure(ConnectionError::Transport, call.claim().await)?;
+                    let host = report_failure(
+                        ConnectionError::HelperStartup,
+                        VoiceHost::connect(&package, &build_commit).await,
+                    )?;
+                    let host = report_failure(
+                        ConnectionError::RuntimeInitialization,
+                        host.initialize_runtime().await,
+                    )?;
+                    let (host, sdp) = report_failure(
+                        ConnectionError::Transport,
+                        host.start_transport(call.media_path.clone()).await,
+                    )?;
                     offer
-                        .send(sdp.into_sdp())
+                        .send(Ok(sdp.into_sdp()))
                         .map_err(|_| anyhow::anyhow!("voice startup cancelled"))?;
-                    run(host, receiver, &state, &controls).await
+                    run(host, &mut receiver, &state, &controls, selection).await
                 };
                 let result = runtime.block_on(Abortable::new(Abortable::new(task, abort), stopped));
-                if !matches!(result, Err(_) | Ok(Err(_)) | Ok(Ok(Ok(())))) {
+                if let Ok(Ok(Err(error))) = result {
+                    let failure = error
+                        .downcast_ref::<ConnectionError>()
+                        .copied()
+                        .unwrap_or(ConnectionError::Failed);
+                    let _ = offer.try_send(Err(failure));
                     *state
                         .error
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some("Voice helper stopped unexpectedly.".into());
+                        Some((failure, failure.to_string()));
                 }
             })?;
         let offer_sdp = result
             .recv_timeout(STARTUP_WAIT)
-            .map_err(|_| anyhow::anyhow!("voice startup failed"))?;
+            .map_err(|_| anyhow::anyhow!("voice startup failed"))??;
         Ok(StartedRealtimeWebrtcSession { offer_sdp, handle })
     }
 }
@@ -217,7 +238,7 @@ impl RealtimeWebrtcSessionHandle {
         }
     }
 
-    pub fn take_error(&self) -> Option<String> {
+    pub fn take_error(&self) -> Option<(ConnectionError, String)> {
         self.0
             .state
             .error
@@ -236,13 +257,18 @@ impl RealtimeWebrtcSessionHandle {
 
     fn send(&self, command: Command) -> Result<()> {
         if self.0.sender.try_send(command).is_err() {
-            *self
+            let mut error = self
                 .0
                 .state
                 .error
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some("Voice control channel unavailable.".into());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if error.is_none() {
+                *error = Some((
+                    ConnectionError::Failed,
+                    "Voice control channel unavailable.".into(),
+                ));
+            }
             self.close();
             anyhow::bail!("voice control channel unavailable");
         }
@@ -252,9 +278,10 @@ impl RealtimeWebrtcSessionHandle {
 
 async fn run(
     mut host: VoiceHost,
-    mut commands: mpsc::Receiver<Command>,
+    commands: &mut mpsc::Receiver<Command>,
     state: &State,
     controls: &Mutex<AudioControls>,
+    selection: AudioDeviceSelection,
 ) -> Result<()> {
     let mut connected = false;
     let mut poll = tokio::time::interval(Duration::from_millis(/*millis*/ 50));
@@ -264,39 +291,70 @@ async fn run(
             biased;
             command = commands.recv() => match command {
                 Some(Command::Answer(sdp, complete)) if !connected => {
-                    host = match host.apply_answer(sdp).await {
+                    let startup = async {
+                        let mut host = report_failure(ConnectionError::Transport, host.apply_answer(sdp).await)?;
+                        host = report_failure(ConnectionError::AudioDevices, host.open_devices(selection.clone()).await)?;
+                        let applied = startup_controls(commands, controls, |initial| {
+                            host.begin_audio_controls(initial)
+                        });
+                        let applied = report_failure(ConnectionError::AudioControls, applied)?;
+                        report_failure(ConnectionError::AudioControls, applied.await)?;
+                        Ok::<_, anyhow::Error>(host)
+                    }.await;
+                    host = match startup {
                         Ok(host) => host,
                         Err(error) => {
-                            let failure = error.downcast_ref::<crate::ConnectionError>()
-                                .copied().unwrap_or(crate::ConnectionError::Failed);
+                            let failure = error.downcast_ref::<ConnectionError>()
+                                .copied().unwrap_or(ConnectionError::Failed);
                             let _ = complete.send(Err(failure));
                             // This failure is delivered by the startup completion only.
-                            return Ok(());
+                            return std::future::pending().await;
                         }
                     };
-                    host = host.open_devices().await?;
-                    let applied = startup_controls(&mut commands, controls, |initial| {
-                        host.begin_audio_controls(initial)
-                    })?;
-                    applied.await?;
                     connected = true;
                     let _ = complete.send(Ok(()));
                 }
                 Some(Command::Controls(next)) => {
                     if connected {
-                        host.set_audio_controls(next).await?;
+                        report_failure(ConnectionError::AudioControls, host.set_audio_controls(next).await)?;
                     }
                 }
                 Some(Command::Answer(..)) => anyhow::bail!("voice answer already applied"),
-                None => return host.close().await,
+                None => return report_failure(ConnectionError::Shutdown, host.close().await),
             },
             _ = poll.tick() => {
-                let audio = host.inspect_audio().await?;
+                let audio = report_failure(ConnectionError::AudioSession, host.inspect_audio().await)?;
                 state.microphone.fetch_max(audio.microphone_peak, Ordering::Release);
                 state.speaker.fetch_max(audio.speaker_peak, Ordering::Release);
             }
         }
     }
+}
+
+// Keep diagnostics bounded and independent of untyped native, SDP, or device error text.
+fn report_failure<T>(stage: ConnectionError, result: Result<T>) -> Result<T> {
+    result.map_err(|error| {
+        let kind = if error.is::<tokio::time::error::Elapsed>() {
+            "timeout"
+        } else if let Some(error) = error.downcast_ref::<std::io::Error>() {
+            match error.kind() {
+                std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset => "closed",
+                std::io::ErrorKind::InvalidData => "protocol",
+                _ => "io",
+            }
+        } else {
+            "other"
+        };
+        tracing::warn!(?stage, kind, "voice session operation failed");
+        let failure = error
+            .downcast_ref::<ConnectionError>()
+            .copied()
+            .unwrap_or(stage);
+        // Replace the original error instead of retaining a potentially sensitive source chain.
+        anyhow::Error::new(failure)
+    })
 }
 
 // Devices are still disabled. The snapshot and request enqueue share the setters' lock;

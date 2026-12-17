@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 pub struct ViewImageToolOptions {
     pub can_request_original_image_detail: bool,
     pub unified_image_budget: bool,
-    pub include_environment_id: bool,
+    pub(crate) environment_id_description: Option<&'static str>,
 }
 
 pub fn create_view_image_tool(options: ViewImageToolOptions) -> ToolSpec {
@@ -29,13 +29,10 @@ pub fn create_view_image_tool(options: ViewImageToolOptions) -> ToolSpec {
             ),
         );
     }
-    if options.include_environment_id {
+    if let Some(description) = options.environment_id_description {
         properties.insert(
             "environment_id".to_string(),
-            JsonSchema::string(Some(
-                "Environment id from <environment_context>. Omit to use the primary environment."
-                    .to_string(),
-            )),
+            JsonSchema::string(Some(description.to_string())),
         );
     }
 
@@ -46,7 +43,7 @@ pub fn create_view_image_tool(options: ViewImageToolOptions) -> ToolSpec {
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(properties, Some(vec!["path".to_string()]), Some(false.into())),
-        output_schema: Some(view_image_output_schema(options)),
+        output_schema: Some(view_image_output_schema(options).into()),
     })
 }
 

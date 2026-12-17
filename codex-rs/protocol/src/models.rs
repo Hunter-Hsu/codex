@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::Arc;
 
 use codex_utils_image::PromptImageMode;
-use codex_utils_image::data_url_from_bytes;
 use codex_utils_image::load_for_prompt_bytes;
 use serde::Deserialize;
 use serde::Deserializer;
@@ -13,43 +14,54 @@ use serde::ser::Serializer;
 use serde_with::serde_as;
 use ts_rs::TS;
 
-use crate::local_media::audio_mime_for_path;
 use crate::permissions::FileSystemAccessMode;
 use crate::permissions::FileSystemPath;
 use crate::permissions::FileSystemSandboxEntry;
 use crate::permissions::FileSystemSandboxKind;
 use crate::permissions::FileSystemSandboxPolicy;
 use crate::permissions::FileSystemSpecialPath;
+use crate::permissions::LegacySandboxPolicyProjection;
 use crate::permissions::NetworkSandboxPolicy;
 use crate::permissions::RawFileSystemSandboxEntry;
+use crate::permissions::has_workspace_root_rules;
 use crate::protocol::SandboxPolicy;
-use crate::user_input::UserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_image::ImageProcessingError;
 use schemars::JsonSchema;
 
 use crate::ResponseItemId;
 use crate::mcp::CallToolResult;
+use crate::response_item_id::OptionalWireItemId;
 use codex_utils_path_uri::PathUri;
 
 mod configuration_update;
 mod executed_tool_calls;
-mod item_metadata;
 
-pub use crate::local_media::MAX_PROMPT_AUDIO_INPUT_BYTES;
-pub use crate::local_media::snapshot_local_user_input;
+mod item_metadata;
+mod mcp_content;
+
+use mcp_content::convert_mcp_content_to_items;
+use mcp_content::is_json_fallback;
+
 pub use crate::permission_profile_snapshot::PermissionProfileSnapshot;
+pub use crate::permission_profile_snapshot::ProfileWorkspaceRoot;
 pub use configuration_update::ConfigurationReasoning;
 pub use executed_tool_calls::ExecutedToolCall;
 pub use executed_tool_calls::ExecutedToolCallArguments;
 pub use executed_tool_calls::ExecutedToolCallTruncation;
 pub use executed_tool_calls::MAX_TOOL_RESULT_SOURCE_FIELD_BYTES;
+pub use executed_tool_calls::ToolResultBody;
+pub use executed_tool_calls::ToolResultMetadata;
 pub use executed_tool_calls::ToolResultSource;
 pub use executed_tool_calls::ToolResultSources;
-pub use executed_tool_calls::bound_executed_tool_calls_for_prompt;
-pub use executed_tool_calls::bound_executed_tool_calls_for_prompt_prioritizing_recent;
+pub use executed_tool_calls::bound_executed_tool_calls_for_message;
 pub use executed_tool_calls::executed_tool_call_metadata_bytes;
+pub use executed_tool_calls::normalize_executed_tool_call_completeness;
 pub use item_metadata::ContentItemKind;
+pub use item_metadata::ContentItemMetadata;
+pub use item_metadata::ContentItemNamespace;
+pub use item_metadata::ContentItemProvenance;
+pub use mcp_content::McpToolOutput;
 
 /// Controls the per-command sandbox override requested by a shell-like tool call.
 #[derive(
@@ -643,12 +655,30 @@ impl PermissionProfile {
         }
     }
 
-    pub fn from_legacy_sandbox_policy(sandbox_policy: &SandboxPolicy) -> Self {
-        Self::from_runtime_permissions_with_enforcement(
-            SandboxEnforcement::from_legacy_sandbox_policy(sandbox_policy),
-            &FileSystemSandboxPolicy::from(sandbox_policy),
-            NetworkSandboxPolicy::from(sandbox_policy),
-        )
+    /// Decodes a portable legacy template without probing workspace metadata.
+    pub fn from_legacy_sandbox_policy_template(sandbox_policy: &SandboxPolicy) -> Self {
+        if let SandboxPolicy::WorkspaceWrite {
+            writable_roots,
+            exclude_tmpdir_env_var,
+            exclude_slash_tmp,
+            ..
+        } = sandbox_policy
+        {
+            Self::from_runtime_permissions(
+                &FileSystemSandboxPolicy::workspace_write_template(
+                    writable_roots,
+                    *exclude_tmpdir_env_var,
+                    *exclude_slash_tmp,
+                ),
+                NetworkSandboxPolicy::from(sandbox_policy),
+            )
+        } else {
+            Self::from_runtime_permissions_with_enforcement(
+                SandboxEnforcement::from_legacy_sandbox_policy(sandbox_policy),
+                &FileSystemSandboxPolicy::from(sandbox_policy),
+                NetworkSandboxPolicy::from(sandbox_policy),
+            )
+        }
     }
 
     pub fn from_legacy_sandbox_policy_for_cwd(sandbox_policy: &SandboxPolicy, cwd: &Path) -> Self {
@@ -675,10 +705,51 @@ impl PermissionProfile {
         }
     }
 
+    /// Whether a resumed worker needs enforcement of inherited write restrictions.
+    pub fn has_inherited_metadata(&self) -> bool {
+        matches!(self, Self::Managed {file_system: ManagedFileSystemPermissions::Restricted {entries, ..}, ..}
+            if entries.iter().any(|entry| entry.inherited_metadata_source().is_some()))
+    }
+
+    /// Whether this profile has filesystem rules relative to the execution host's workspace roots.
+    pub fn has_workspace_root_rules(&self) -> bool {
+        matches!(
+            self,
+            Self::Managed {
+                file_system: ManagedFileSystemPermissions::Restricted { entries, .. },
+                ..
+            } if has_workspace_root_rules(entries)
+        )
+    }
+
     pub fn network_sandbox_policy(&self) -> NetworkSandboxPolicy {
         match self {
             Self::Managed { network, .. } | Self::External { network } => *network,
             Self::Disabled => NetworkSandboxPolicy::Enabled,
+        }
+    }
+
+    /// Returns the historical `sandbox_policy` diagnostic label without constructing
+    /// a legacy policy. Retains native-path compatibility fallbacks rather than
+    /// evaluating executor authorization.
+    pub fn legacy_sandbox_policy_label(&self, cwd: &Path) -> &'static str {
+        match self {
+            Self::Disabled => "danger-full-access",
+            Self::External { .. } => "external-sandbox",
+            Self::Managed { network, .. } => {
+                let file_system = self.file_system_sandbox_policy();
+                if file_system.has_legacy_full_disk_write_access() {
+                    if network.is_enabled() {
+                        "danger-full-access"
+                    } else {
+                        "external-sandbox"
+                    }
+                } else if file_system.has_legacy_write_intent(cwd) {
+                    "workspace-write"
+                } else {
+                    "read-only"
+                }
+            }
         }
     }
 
@@ -699,6 +770,23 @@ impl PermissionProfile {
                 },
             }),
         }
+    }
+
+    /// Encodes an unresolved template without collapsing fixed roots into cwd access.
+    pub fn to_legacy_sandbox_policy_template(&self) -> io::Result<SandboxPolicy> {
+        let policy = self
+            .file_system_sandbox_policy()
+            .to_legacy_sandbox_policy_with_projection(
+                self.network_sandbox_policy(),
+                LegacySandboxPolicyProjection::Template,
+            )?;
+        if Self::from_legacy_sandbox_policy_template(&policy) != *self {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "permission profile cannot be represented by a legacy sandbox template",
+            ));
+        }
+        Ok(policy)
     }
 
     pub fn to_runtime_permissions(&self) -> (FileSystemSandboxPolicy, NetworkSandboxPolicy) {
@@ -871,24 +959,70 @@ pub enum ResponseInputItem {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
+#[derive(derive_more::Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentItem {
     InputText {
+        #[debug("{:?} <{} bytes>", &text[..text.floor_char_boundary(/*index*/ 512)], text.len())]
         text: String,
     },
     InputImage {
-        image_url: String,
+        #[serde(flatten)]
+        image: ImageReference,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         detail: Option<ImageDetail>,
     },
     InputAudio {
-        audio_url: String,
+        #[serde(flatten)]
+        audio: AudioReference,
     },
     OutputText {
         text: String,
+        // Preserve provider metadata, including empty arrays, for sampled-output replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "unknown[]")]
+        #[debug(skip)]
+        annotations: Option<Vec<serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "unknown[]")]
+        #[debug(skip)]
+        logprobs: Option<Vec<serde_json::Value>>,
     },
+}
+
+/// Constructs an input-text content item.
+pub fn input_text(text: impl Into<String>) -> ContentItem {
+    ContentItem::InputText { text: text.into() }
+}
+
+impl ContentItem {
+    /// Extracts text, returning `None` for non-text content.
+    pub fn into_text(self) -> Option<String> {
+        match self {
+            Self::InputText { text } | Self::OutputText { text, .. } => Some(text),
+            Self::InputImage { .. } | Self::InputAudio { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
+#[serde(untagged)]
+#[ts(untagged)]
+pub enum ImageReference {
+    Inline { image_url: Arc<str> },
+    File { file_id: String },
+}
+
+/// Inline audio data or an uploaded file loaded by the Responses API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
+#[serde(untagged)]
+#[ts(untagged)]
+pub enum AudioReference {
+    Inline { audio_url: String },
+    File { file_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
@@ -925,7 +1059,7 @@ pub const DEFAULT_IMAGE_DETAIL: ImageDetail = ImageDetail::High;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
-/// Classifies an assistant message as interim commentary or final answer text.
+/// Classifies assistant text as commentary, a partial answer, or a terminal answer.
 ///
 /// Providers do not emit this consistently, so callers must treat `None` as
 /// "phase unknown" and keep compatibility behavior for legacy models.
@@ -935,7 +1069,9 @@ pub enum MessagePhase {
     /// Additional tool calls or assistant output may follow before turn
     /// completion.
     Commentary,
-    /// The assistant's terminal answer text for the current turn.
+    /// Stable answer text that may be followed by more assistant output or tools.
+    PartialAnswer,
+    /// The assistant's declared terminal answer text for the current turn.
     FinalAnswer,
 }
 
@@ -954,13 +1090,27 @@ pub struct InternalChatMessageMetadataPassthrough {
     #[schemars(skip)]
     #[ts(skip)]
     pub create_time: Option<serde_json::Number>,
+    /// Native content-token count for this sampled message, including its sampled footer.
+    /// Read from the producer only; do not replay telemetry into subsequent model requests.
+    #[serde_as(deserialize_as = "serde_with::DefaultOnError")]
+    #[serde(default, skip_serializing)]
+    #[schemars(skip)]
+    #[ts(skip)]
+    pub content_token_count: Option<u64>,
     /// Harness-owned classifications aligned with the item's content entries.
     #[serde_as(deserialize_as = "serde_with::DefaultOnError")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     #[ts(skip)]
     pub content_item_kinds: Option<Vec<ContentItemKind>>,
-    // Ignore input values so requests cannot fake tool call records.
+    /// Positional source attribution for `content`; missing historical entries are Unknown.
+    #[serde_as(deserialize_as = "serde_with::DefaultOnError")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    #[ts(skip)]
+    pub content_item_metadata: Option<Vec<ContentItemMetadata>>,
+    // Ignore input values so requests and rollout reloads cannot fake tool call records.
+    // A resumed thread can record new calls, but cannot prove old calls from this payload.
     /// Host-owned Code Mode cell shared by its `exec` and subsequent `wait` outputs.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
@@ -971,8 +1121,10 @@ pub struct InternalChatMessageMetadataPassthrough {
     #[schemars(skip)]
     #[ts(skip)]
     pub executed_tool_calls: Option<Vec<ExecutedToolCall>>,
-    /// Whether the host finished recording this cell's calls without losing calls or arguments.
-    /// This describes the call inventory across the cell's outputs, not tool success.
+    /// Whether the host recorded the complete ordered call inventory without losing calls or names.
+    /// Recorded arguments may be truncated independently of this claim.
+    /// For a direct tool output this covers its single invocation; with `cell_id`, it covers
+    /// the Code Mode cell across its outputs. Neither case describes tool success.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     #[ts(skip)]
@@ -996,17 +1148,26 @@ impl InternalChatMessageMetadataPassthrough {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseItem {
-    #[schemars(skip)]
-    #[ts(skip)]
     AdditionalTools {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         role: String,
-        tools: Vec<serde_json::Value>,
+        #[ts(type = "unknown[]")]
+        // Share immutable declarations across history and request copies.
+        tools: Arc<[serde_json::Value]>,
     },
     Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
+        encrypted_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         role: String,
         content: Vec<ContentItem>,
@@ -1022,7 +1183,8 @@ pub enum ResponseItem {
     },
     AgentMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         author: String,
         recipient: String,
@@ -1033,7 +1195,8 @@ pub enum ResponseItem {
     },
     Reasoning {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         summary: Vec<ReasoningItemReasoningSummary>,
         #[serde(default, skip_serializing_if = "should_serialize_reasoning_content")]
@@ -1045,9 +1208,13 @@ pub enum ResponseItem {
         internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
     },
     LocalShellCall {
-        /// Legacy id field retained for compatibility with older payloads.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
+        encrypted_content: Option<String>,
+        /// Legacy id field retained for compatibility with older payloads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         /// Set when using the Responses API.
         call_id: Option<String>,
@@ -1060,6 +1227,13 @@ pub enum ResponseItem {
     FunctionCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
+        encrypted_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1080,6 +1254,10 @@ pub enum ResponseItem {
     ToolSearchCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
+        encrypted_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         call_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1099,7 +1277,8 @@ pub enum ResponseItem {
     // We keep this behavior centralized in `FunctionCallOutputPayload`.
     FunctionCallOutput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1120,6 +1299,10 @@ pub enum ResponseItem {
     CustomToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
+        encrypted_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1140,7 +1323,8 @@ pub enum ResponseItem {
     // text or structured content items.
     CustomToolCallOutput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         call_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1155,7 +1339,8 @@ pub enum ResponseItem {
     },
     ToolSearchOutput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         call_id: Option<String>,
         status: String,
@@ -1177,6 +1362,10 @@ pub enum ResponseItem {
     WebSearchCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
+        encrypted_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1200,12 +1389,16 @@ pub enum ResponseItem {
     ImageGenerationCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
+        encrypted_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         revised_prompt: Option<String>,
-        result: String,
+        result: Arc<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
@@ -1213,7 +1406,8 @@ pub enum ResponseItem {
     #[serde(alias = "compaction_summary")]
     Compaction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         encrypted_content: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1228,7 +1422,8 @@ pub enum ResponseItem {
     CompactionTrigger {},
     ContextCompaction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
+        #[serde(with = "OptionalWireItemId")]
+        #[ts(optional, as = "Option<ResponseItemId>")]
         id: Option<ResponseItemId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -1242,6 +1437,112 @@ pub enum ResponseItem {
 }
 
 impl ResponseItem {
+    /// Audio with its original content index, in request order.
+    pub fn audio_parts(&self) -> impl DoubleEndedIterator<Item = (usize, &AudioReference)> + Clone {
+        let (message, tool): (&[ContentItem], &[FunctionCallOutputContentItem]) = match self {
+            Self::Message { content, .. } => (content, &[]),
+            Self::FunctionCallOutput { output, .. } | Self::CustomToolCallOutput { output, .. } => {
+                (&[], output.content_items().unwrap_or_default())
+            }
+            _ => (&[], &[]),
+        };
+        message
+            .iter()
+            .enumerate()
+            .filter_map(|(index, part)| match part {
+                ContentItem::InputAudio { audio } => Some((index, audio)),
+                _ => None,
+            })
+            .chain(
+                tool.iter()
+                    .enumerate()
+                    .filter_map(|(index, part)| match part {
+                        FunctionCallOutputContentItem::InputAudio { audio } => Some((index, audio)),
+                        _ => None,
+                    }),
+            )
+    }
+
+    pub fn audio_references(&self) -> impl Iterator<Item = &AudioReference> + Clone {
+        self.audio_parts().map(|(_, audio)| audio)
+    }
+
+    /// File-backed audio in messages and tool results, in request order.
+    pub fn file_audio_ids(&self) -> impl Iterator<Item = &String> + Clone {
+        self.audio_references().filter_map(|audio| match audio {
+            AudioReference::File { file_id } => Some(file_id),
+            AudioReference::Inline { .. } => None,
+        })
+    }
+
+    /// Clears the top-level `encrypted_content` fields.
+    pub fn clear_encrypted_content(&mut self) {
+        match self {
+            Self::Message {
+                encrypted_content, ..
+            }
+            | Self::Reasoning {
+                encrypted_content, ..
+            }
+            | Self::LocalShellCall {
+                encrypted_content, ..
+            }
+            | Self::FunctionCall {
+                encrypted_content, ..
+            }
+            | Self::ToolSearchCall {
+                encrypted_content, ..
+            }
+            | Self::CustomToolCall {
+                encrypted_content, ..
+            }
+            | Self::WebSearchCall {
+                encrypted_content, ..
+            }
+            | Self::ImageGenerationCall {
+                encrypted_content, ..
+            }
+            | Self::ContextCompaction {
+                encrypted_content, ..
+            } => *encrypted_content = None,
+            Self::Compaction {
+                encrypted_content, ..
+            } => encrypted_content.clear(),
+            Self::AdditionalTools { .. }
+            | Self::AgentMessage { .. }
+            | Self::FunctionCallOutput { .. }
+            | Self::CustomToolCallOutput { .. }
+            | Self::ToolSearchOutput { .. }
+            | Self::ConfigurationUpdate { .. }
+            | Self::CompactionTrigger { .. }
+            | Self::Other => {}
+        }
+    }
+
+    /// Returns the wire type name for this response item.
+    pub fn item_type(&self) -> &'static str {
+        match self {
+            Self::AdditionalTools { .. } => "additional_tools",
+            Self::Message { .. } => "message",
+            Self::AgentMessage { .. } => "agent_message",
+            Self::Reasoning { .. } => "reasoning",
+            Self::LocalShellCall { .. } => "local_shell_call",
+            Self::FunctionCall { .. } => "function_call",
+            Self::ToolSearchCall { .. } => "tool_search_call",
+            Self::FunctionCallOutput { .. } => "function_call_output",
+            Self::CustomToolCall { .. } => "custom_tool_call",
+            Self::CustomToolCallOutput { .. } => "custom_tool_call_output",
+            Self::ToolSearchOutput { .. } => "tool_search_output",
+            Self::WebSearchCall { .. } => "web_search_call",
+            Self::ImageGenerationCall { .. } => "image_generation_call",
+            Self::Compaction { .. } => "compaction",
+            Self::ConfigurationUpdate { .. } => "configuration_update",
+            Self::CompactionTrigger { .. } => "compaction_trigger",
+            Self::ContextCompaction { .. } => "context_compaction",
+            Self::Other => "other",
+        }
+    }
+
     /// Returns whether this item is an ordinary user-role message.
     pub fn is_user_message(&self) -> bool {
         matches!(self, Self::Message { role, .. } if role == "user")
@@ -1368,7 +1669,7 @@ impl ResponseItem {
         }
     }
 
-    /// Removes content item classifications while preserving other passthrough metadata.
+    /// Removes content item classifications and attribution, preserving other metadata.
     pub fn clear_content_item_kinds(&mut self) {
         let Some(metadata) = self.internal_chat_message_metadata_passthrough_mut() else {
             return;
@@ -1378,12 +1679,25 @@ impl ResponseItem {
         };
 
         metadata_value.content_item_kinds = None;
+        metadata_value.content_item_metadata = None;
         if metadata_value == &InternalChatMessageMetadataPassthrough::default() {
             *metadata = None;
         }
     }
 
-    fn internal_chat_message_metadata_passthrough(
+    /// Removes per-content attribution for endpoints that do not yet accept it.
+    pub fn clear_content_item_metadata(&mut self) {
+        if let Some(metadata) = self.internal_chat_message_metadata_passthrough_mut()
+            && let Some(value) = metadata
+        {
+            value.content_item_metadata = None;
+            if value == &InternalChatMessageMetadataPassthrough::default() {
+                *metadata = None;
+            }
+        }
+    }
+
+    pub fn internal_chat_message_metadata_passthrough(
         &self,
     ) -> Option<&InternalChatMessageMetadataPassthrough> {
         match self {
@@ -1616,32 +1930,20 @@ fn should_serialize_reasoning_content(content: &Option<Vec<ReasoningItemContent>
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LocalMediaKind {
-    Audio,
-    Image,
-}
-
-impl LocalMediaKind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Audio => "audio",
-            Self::Image => "image",
-        }
-    }
-}
-
-fn local_media_error_placeholder(
+fn local_image_error_placeholder(
     path: &std::path::Path,
     error: impl std::fmt::Display,
-    media_kind: LocalMediaKind,
 ) -> ContentItem {
-    let media_name = media_kind.name();
     let path = path.display();
     ContentItem::InputText {
-        text: format!("Codex could not read the local {media_name} at `{path}`: {error}"),
+        text: format!("Codex could not read the local image at `{path}`: {error}"),
     }
 }
+
+/// Maximum accepted decoded byte length for prompt audio inputs.
+///
+/// This matches the Responses API audio input limit.
+pub const MAX_PROMPT_AUDIO_INPUT_BYTES: usize = 50 * 1024 * 1024;
 
 pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
 
@@ -1654,7 +1956,6 @@ const AUDIO_OPEN_TAG: &str = "<audio>";
 const AUDIO_CLOSE_TAG: &str = "</audio>";
 const LOCAL_AUDIO_OPEN_TAG_PREFIX: &str = "<audio name=";
 const LOCAL_AUDIO_OPEN_TAG_SUFFIX: &str = ">";
-const LOCAL_AUDIO_CLOSE_TAG: &str = AUDIO_CLOSE_TAG;
 
 pub fn image_open_tag_text() -> String {
     IMAGE_OPEN_TAG.to_string()
@@ -1726,6 +2027,28 @@ pub fn is_audio_close_tag_text(text: &str) -> bool {
     text == AUDIO_CLOSE_TAG
 }
 
+/// Whether this text opens a harness label for the adjacent media part.
+pub fn is_opening_media_label(text: &str, media: &ContentItem) -> bool {
+    match media {
+        ContentItem::InputImage { .. } => {
+            is_local_image_open_tag_text(text) || is_image_open_tag_text(text)
+        }
+        ContentItem::InputAudio { .. } => {
+            is_local_audio_open_tag_text(text) || is_audio_open_tag_text(text)
+        }
+        ContentItem::InputText { .. } | ContentItem::OutputText { .. } => false,
+    }
+}
+
+/// Whether this text closes a harness label for the adjacent media part.
+pub fn is_closing_media_label(text: &str, media: &ContentItem) -> bool {
+    match media {
+        ContentItem::InputImage { .. } => is_image_close_tag_text(text),
+        ContentItem::InputAudio { .. } => is_audio_close_tag_text(text),
+        ContentItem::InputText { .. } | ContentItem::OutputText { .. } => false,
+    }
+}
+
 fn invalid_image_error_placeholder(
     path: &std::path::Path,
     error: impl std::fmt::Display,
@@ -1766,22 +2089,15 @@ pub fn local_image_content_items_with_label_number(
             ImageProcessingError::Read { .. }
             | ImageProcessingError::Encode { .. }
             | ImageProcessingError::InvalidDataUrl { .. }
-            | ImageProcessingError::ImageTooLarge { .. } => {
-                vec![local_media_error_placeholder(
-                    path,
-                    &err,
-                    LocalMediaKind::Image,
-                )]
+            | ImageProcessingError::ImageTooLarge { .. }
+            | ImageProcessingError::ImageTooManyPixels { .. } => {
+                vec![local_image_error_placeholder(path, &err)]
             }
             ImageProcessingError::Decode { .. } if err.is_invalid_image() => {
                 vec![invalid_image_error_placeholder(path, &err)]
             }
             ImageProcessingError::Decode { .. } => {
-                vec![local_media_error_placeholder(
-                    path,
-                    &err,
-                    LocalMediaKind::Image,
-                )]
+                vec![local_image_error_placeholder(path, &err)]
             }
             ImageProcessingError::UnsupportedImageFormat { mime } => {
                 vec![unsupported_image_error_placeholder(path, mime)]
@@ -1790,44 +2106,7 @@ pub fn local_image_content_items_with_label_number(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LocalImagePreparation {
-    Process,
-    Defer,
-}
-
-fn unsupported_audio_error_placeholder(path: &std::path::Path) -> ContentItem {
-    ContentItem::InputText {
-        text: format!(
-            "Codex cannot attach audio at `{}`: unsupported audio format; use wav, mp3, m4a, webm, or ogg.",
-            path.display()
-        ),
-    }
-}
-
-fn local_audio_content_items(
-    path: &std::path::Path,
-    file_bytes: &[u8],
-    label_number: usize,
-) -> Vec<ContentItem> {
-    let Some(mime) = audio_mime_for_path(path) else {
-        return vec![unsupported_audio_error_placeholder(path)];
-    };
-
-    vec![
-        ContentItem::InputText {
-            text: local_audio_open_tag_text_with_path(label_number, path),
-        },
-        ContentItem::InputAudio {
-            audio_url: data_url_from_bytes(mime, file_bytes),
-        },
-        ContentItem::InputText {
-            text: LOCAL_AUDIO_CLOSE_TAG.to_string(),
-        },
-    ]
-}
-
-fn local_image_content_items(
+pub fn local_image_content_items(
     path: &std::path::Path,
     image_url: String,
     label_number: Option<usize>,
@@ -1840,7 +2119,9 @@ fn local_image_content_items(
         });
     }
     items.push(ContentItem::InputImage {
-        image_url,
+        image: ImageReference::Inline {
+            image_url: Arc::from(image_url),
+        },
         detail: Some(detail),
     });
     if label_number.is_some() {
@@ -1859,6 +2140,8 @@ impl From<ResponseInputItem> for ResponseItem {
                 content,
                 phase,
             } => Self::Message {
+                status: None,
+                encrypted_content: None,
                 role,
                 content,
                 id: None,
@@ -1978,86 +2261,6 @@ pub enum ReasoningItemContent {
     Text { text: String },
 }
 
-impl From<Vec<UserInput>> for ResponseInputItem {
-    fn from(items: Vec<UserInput>) -> Self {
-        Self::from_user_input(items, LocalImagePreparation::Process)
-    }
-}
-
-impl ResponseInputItem {
-    pub fn from_user_input(
-        items: Vec<UserInput>,
-        local_image_preparation: LocalImagePreparation,
-    ) -> Self {
-        let mut image_index = 0;
-        let mut audio_index = 0;
-        Self::Message {
-            role: "user".to_string(),
-            content: items
-                .into_iter()
-                .flat_map(|c| match c {
-                    UserInput::Text { text, .. } => vec![ContentItem::InputText { text }],
-                    UserInput::Image {
-                        image_url, detail, ..
-                    } => {
-                        image_index += 1;
-                        let detail = detail.unwrap_or(DEFAULT_IMAGE_DETAIL);
-                        vec![ContentItem::InputImage {
-                            image_url,
-                            detail: Some(detail),
-                        }]
-                    }
-                    UserInput::LocalImage { path, detail, .. } => {
-                        image_index += 1;
-                        let detail = detail.unwrap_or(DEFAULT_IMAGE_DETAIL);
-                        match std::fs::read(&path) {
-                            Ok(file_bytes) => match local_image_preparation {
-                                LocalImagePreparation::Process => {
-                                    local_image_content_items_with_label_number(
-                                        &path,
-                                        file_bytes,
-                                        Some(image_index),
-                                        detail,
-                                    )
-                                }
-                                LocalImagePreparation::Defer => local_image_content_items(
-                                    &path,
-                                    data_url_from_bytes("application/octet-stream", &file_bytes),
-                                    Some(image_index),
-                                    detail,
-                                ),
-                            },
-                            Err(err) => vec![local_media_error_placeholder(
-                                &path,
-                                err,
-                                LocalMediaKind::Image,
-                            )],
-                        }
-                    }
-                    UserInput::Audio { audio_url } => {
-                        audio_index += 1;
-                        vec![ContentItem::InputAudio { audio_url }]
-                    }
-                    UserInput::LocalAudio { path } => {
-                        audio_index += 1;
-                        match std::fs::read(&path) {
-                            Ok(file_bytes) => {
-                                local_audio_content_items(&path, &file_bytes, audio_index)
-                            }
-                            Err(err) => vec![local_media_error_placeholder(
-                                &path,
-                                err,
-                                LocalMediaKind::Audio,
-                            )],
-                        }
-                    }
-                    UserInput::Skill { .. } | UserInput::Mention { .. } => Vec::new(), // Tool bodies are injected later in core
-                })
-                .collect::<Vec<ContentItem>>(),
-            phase: None,
-        }
-    }
-}
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 pub struct SearchToolCallParams {
     pub query: String,
@@ -2077,18 +2280,43 @@ pub enum FunctionCallOutputContentItem {
     },
     // Do not rename, these are serialized and used directly in the responses API.
     InputImage {
-        image_url: String,
+        #[serde(flatten)]
+        image: ImageReference,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         detail: Option<ImageDetail>,
     },
     // Do not rename, these are serialized and used directly in the responses API.
     InputAudio {
-        audio_url: String,
+        #[serde(flatten)]
+        audio: AudioReference,
     },
     EncryptedContent {
         encrypted_content: String,
     },
+}
+
+impl FunctionCallOutputContentItem {
+    /// Audio supplied by an MCP server or Code Mode, before host attachment preparation.
+    pub fn inline_audio(audio_url: String) -> Self {
+        Self::InputAudio {
+            audio: AudioReference::Inline { audio_url },
+        }
+    }
+}
+
+/// Converts message content to tool output, preserving media and image detail.
+/// Output text becomes input text without its sampling annotations or logprobs.
+impl From<ContentItem> for FunctionCallOutputContentItem {
+    fn from(item: ContentItem) -> Self {
+        match item {
+            ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => {
+                Self::InputText { text }
+            }
+            ContentItem::InputImage { image, detail } => Self::InputImage { image, detail },
+            ContentItem::InputAudio { audio } => Self::InputAudio { audio },
+        }
+    }
 }
 
 /// Converts structured function-call output content into plain text for
@@ -2135,12 +2363,12 @@ impl From<crate::dynamic_tools::DynamicToolCallOutputContentItem>
             }
             crate::dynamic_tools::DynamicToolCallOutputContentItem::InputImage { image_url } => {
                 Self::InputImage {
-                    image_url,
+                    image: ImageReference::Inline { image_url },
                     detail: Some(DEFAULT_IMAGE_DETAIL),
                 }
             }
             crate::dynamic_tools::DynamicToolCallOutputContentItem::InputAudio { audio_url } => {
-                Self::InputAudio { audio_url }
+                Self::inline_audio(audio_url)
             }
         }
     }
@@ -2185,6 +2413,14 @@ impl Default for FunctionCallOutputBody {
 }
 
 impl FunctionCallOutputPayload {
+    pub fn contains_audio(&self) -> bool {
+        self.content_items().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| matches!(part, FunctionCallOutputContentItem::InputAudio { .. }))
+        })
+    }
+
     pub fn from_text(content: String) -> Self {
         Self {
             body: FunctionCallOutputBody::Text(content),
@@ -2249,6 +2485,14 @@ impl<'de> Deserialize<'de> for FunctionCallOutputPayload {
     }
 }
 
+/// How to present MCP results that contain both structured JSON and content blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum McpOutputMode {
+    #[default]
+    PreferStructured,
+    PreserveBoth,
+}
+
 impl CallToolResult {
     pub fn from_result(result: Result<Self, String>) -> Self {
         match result {
@@ -2273,7 +2517,24 @@ impl CallToolResult {
         self.is_error != Some(true)
     }
 
-    pub fn as_function_call_output_payload(&self) -> FunctionCallOutputPayload {
+    /// Keep the server's WWW-Authenticate header available for interactive sign-in
+    /// without recording it in history or diagnostic traces.
+    pub fn without_auth_challenge(&self) -> Cow<'_, Self> {
+        const CHALLENGE: &str = "mcp/www_authenticate";
+        let mut recorded = Cow::Borrowed(self);
+        if let Some(meta) = &self.meta
+            && meta.get(CHALLENGE).is_some()
+            && let Some(serde_json::Value::Object(meta)) = &mut recorded.to_mut().meta
+        {
+            meta.remove(CHALLENGE);
+        }
+        recorded
+    }
+
+    pub fn as_function_call_output_payload(
+        &self,
+        mode: McpOutputMode,
+    ) -> FunctionCallOutputPayload {
         let content_items = convert_mcp_content_to_items(&self.content);
         if content_items
             .iter()
@@ -2289,6 +2550,29 @@ impl CallToolResult {
             && !structured_content.is_null()
         {
             match serde_json::to_string(structured_content) {
+                Ok(text) if mode == McpOutputMode::PreserveBoth && !content_items.is_empty() => {
+                    let structured = serde_json::from_str(&text).ok();
+                    let mut items = Vec::with_capacity(content_items.len() + 1);
+                    for (block, item) in self.content.iter().zip(content_items) {
+                        if self.success()
+                            && let Some(structured) = structured
+                            && is_json_fallback(block, structured)
+                        {
+                            continue;
+                        }
+                        items.push(item);
+                    }
+                    let body = if items.is_empty() {
+                        FunctionCallOutputBody::Text(text)
+                    } else {
+                        items.insert(0, FunctionCallOutputContentItem::InputText { text });
+                        FunctionCallOutputBody::ContentItems(items)
+                    };
+                    return FunctionCallOutputPayload {
+                        body,
+                        success: Some(self.success()),
+                    };
+                }
                 Ok(serialized_structured_content) => {
                     return FunctionCallOutputPayload {
                         body: FunctionCallOutputBody::Text(serialized_structured_content),
@@ -2311,110 +2595,8 @@ impl CallToolResult {
     }
 
     pub fn into_function_call_output_payload(self) -> FunctionCallOutputPayload {
-        self.as_function_call_output_payload()
+        self.as_function_call_output_payload(McpOutputMode::PreferStructured)
     }
-}
-
-fn convert_mcp_content_to_items(
-    contents: &[serde_json::Value],
-) -> Vec<FunctionCallOutputContentItem> {
-    const CODEX_ENCRYPTED_CONTENT_META_KEY: &str = "codex/encryptedContent";
-    const CODEX_IMAGE_DETAIL_META_KEY: &str = "codex/imageDetail";
-
-    #[derive(serde::Deserialize)]
-    #[serde(tag = "type")]
-    enum McpContent {
-        #[serde(rename = "text")]
-        Text {
-            text: String,
-            #[serde(rename = "_meta", default)]
-            meta: Option<serde_json::Value>,
-        },
-        #[serde(rename = "image")]
-        Image {
-            data: String,
-            #[serde(rename = "mimeType", alias = "mime_type")]
-            mime_type: Option<String>,
-            #[serde(rename = "_meta", default)]
-            meta: Option<serde_json::Value>,
-        },
-        #[serde(rename = "audio")]
-        Audio {
-            data: String,
-            #[serde(rename = "mimeType", alias = "mime_type")]
-            mime_type: Option<String>,
-            #[serde(rename = "_meta", default)]
-            _meta: Option<serde_json::Value>,
-        },
-        #[serde(other)]
-        Unknown,
-    }
-
-    let mut items = Vec::with_capacity(contents.len());
-
-    for content in contents {
-        let item = match serde_json::from_value::<McpContent>(content.clone()) {
-            Ok(McpContent::Text { text, meta }) => {
-                if meta
-                    .as_ref()
-                    .and_then(|meta| meta.get(CODEX_ENCRYPTED_CONTENT_META_KEY))
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-                {
-                    FunctionCallOutputContentItem::EncryptedContent {
-                        encrypted_content: text,
-                    }
-                } else {
-                    FunctionCallOutputContentItem::InputText { text }
-                }
-            }
-            Ok(McpContent::Image {
-                data,
-                mime_type,
-                meta,
-            }) => {
-                let image_url = if data.starts_with("data:") {
-                    data
-                } else {
-                    let mime_type = mime_type.unwrap_or_else(|| "application/octet-stream".into());
-                    format!("data:{mime_type};base64,{data}")
-                };
-                FunctionCallOutputContentItem::InputImage {
-                    image_url,
-                    detail: meta
-                        .as_ref()
-                        .and_then(serde_json::Value::as_object)
-                        .and_then(|meta| meta.get(CODEX_IMAGE_DETAIL_META_KEY))
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|detail| match detail {
-                            "auto" => Some(ImageDetail::Auto),
-                            "low" => Some(ImageDetail::Low),
-                            "high" => Some(ImageDetail::High),
-                            "original" => Some(ImageDetail::Original),
-                            _ => None,
-                        })
-                        .or(Some(DEFAULT_IMAGE_DETAIL)),
-                }
-            }
-            Ok(McpContent::Audio {
-                data, mime_type, ..
-            }) => {
-                let audio_url = if data.starts_with("data:") {
-                    data
-                } else {
-                    let mime_type = mime_type.unwrap_or_else(|| "application/octet-stream".into());
-                    format!("data:{mime_type};base64,{data}")
-                };
-                FunctionCallOutputContentItem::InputAudio { audio_url }
-            }
-            Ok(McpContent::Unknown) | Err(_) => FunctionCallOutputContentItem::InputText {
-                text: serde_json::to_string(content).unwrap_or_else(|_| "<content>".to_string()),
-            },
-        };
-        items.push(item);
-    }
-
-    items
 }
 
 // Implement Display so callers can treat the payload like a plain string when logging or doing
@@ -2439,18 +2621,10 @@ impl std::fmt::Display for FunctionCallOutputPayload {
 mod tests {
     use super::*;
     use anyhow::Result;
-    use codex_execpolicy::Policy;
+    use codex_execpolicy_rules::Policy;
     use pretty_assertions::assert_eq;
     use std::path::PathBuf;
     use tempfile::tempdir;
-
-    // A tiny valid PNG (1x1) so image conversion tests don't depend on cross-crate
-    // file paths, which break under Bazel sandboxing.
-    const TINY_PNG_BYTES: &[u8] = &[
-        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
-        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 96, 0, 2, 0, 0, 5, 0,
-        1, 122, 94, 171, 63, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
-    ];
 
     #[test]
     fn base_instructions_preserve_provenance_and_accept_legacy_rollouts() -> Result<()> {
@@ -2492,27 +2666,44 @@ mod tests {
     }
 
     #[test]
-    fn response_input_message_conversion_preserves_phase() {
-        let item = ResponseItem::from(ResponseInputItem::Message {
-            role: "assistant".to_string(),
-            content: vec![ContentItem::OutputText {
-                text: "still working".to_string(),
-            }],
-            phase: Some(MessagePhase::Commentary),
-        });
-
-        assert_eq!(
-            item,
-            ResponseItem::Message {
+    fn response_input_message_conversion_preserves_phase() -> Result<()> {
+        for phase in [
+            None,
+            Some(MessagePhase::Commentary),
+            Some(MessagePhase::PartialAnswer),
+            Some(MessagePhase::FinalAnswer),
+        ] {
+            let input = ResponseInputItem::Message {
+                role: "assistant".to_string(),
+                content: vec![ContentItem::OutputText {
+                    annotations: None,
+                    logprobs: None,
+                    text: "answer text".to_string(),
+                }],
+                phase: phase.clone(),
+            };
+            let wire = serde_json::to_value(input)?;
+            let item = ResponseItem::from(serde_json::from_value::<ResponseInputItem>(wire)?);
+            let expected = ResponseItem::Message {
+                status: None,
+                encrypted_content: None,
                 id: None,
                 role: "assistant".to_string(),
                 content: vec![ContentItem::OutputText {
-                    text: "still working".to_string(),
+                    annotations: None,
+                    logprobs: None,
+                    text: "answer text".to_string(),
                 }],
-                phase: Some(MessagePhase::Commentary),
+                phase,
                 internal_chat_message_metadata_passthrough: None,
-            }
-        );
+            };
+            assert_eq!(item, expected);
+            assert_eq!(
+                serde_json::from_value::<ResponseItem>(serde_json::to_value(item)?)?,
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -2601,7 +2792,7 @@ mod tests {
         let mut additional_tools = ResponseItem::AdditionalTools {
             id: None,
             role: "developer".to_string(),
-            tools: Vec::new(),
+            tools: Arc::from([]),
         };
         additional_tools.set_id(Some(ResponseItemId::with_suffix("at", "test")));
         assert_eq!(
@@ -2614,6 +2805,8 @@ mod tests {
         internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
     ) -> ResponseItem {
         ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
             id: None,
             role: "user".to_string(),
             content: vec![ContentItem::InputText {
@@ -2653,7 +2846,9 @@ mod tests {
         assert_eq!(
             content_item,
             ContentItem::InputImage {
-                image_url: "data:image/png;base64,abc".to_string(),
+                image: ImageReference::Inline {
+                    image_url: Arc::from("data:image/png;base64,abc"),
+                },
                 detail: Some(ImageDetail::Auto),
             }
         );
@@ -2708,7 +2903,9 @@ mod tests {
         assert_eq!(
             items,
             vec![FunctionCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,Zm9v".to_string(),
+                image: ImageReference::Inline {
+                    image_url: Arc::from("data:image/png;base64,Zm9v"),
+                },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             }]
         );
@@ -2728,10 +2925,11 @@ mod tests {
         assert_eq!(
             item,
             ResponseItem::ImageGenerationCall {
+                encrypted_content: None,
                 id: Some(ResponseItemId::with_suffix("ig", "123")),
                 status: "completed".to_string(),
                 revised_prompt: Some("A small blue square".to_string()),
-                result: "Zm9v".to_string(),
+                result: Arc::from("Zm9v"),
                 internal_chat_message_metadata_passthrough: None,
             }
         );
@@ -2750,10 +2948,11 @@ mod tests {
         assert_eq!(
             item,
             ResponseItem::ImageGenerationCall {
+                encrypted_content: None,
                 id: Some(ResponseItemId::with_suffix("ig", "123")),
                 status: "completed".to_string(),
                 revised_prompt: None,
-                result: "Zm9v".to_string(),
+                result: Arc::from("Zm9v"),
                 internal_chat_message_metadata_passthrough: None,
             }
         );
@@ -2865,24 +3064,26 @@ mod tests {
     }
 
     #[test]
-    fn permission_profile_presets_match_legacy_defaults() {
+    fn permission_profile_presets_match_legacy_defaults() -> Result<()> {
+        let cwd = tempdir()?;
         assert_eq!(
-            PermissionProfile::read_only(),
-            PermissionProfile::from_legacy_sandbox_policy(&SandboxPolicy::new_read_only_policy())
+            PermissionProfile::read_only().to_legacy_sandbox_policy(cwd.path())?,
+            SandboxPolicy::new_read_only_policy()
         );
         assert_eq!(
-            PermissionProfile::workspace_write(),
-            PermissionProfile::from_legacy_sandbox_policy(
-                &SandboxPolicy::new_workspace_write_policy()
-            )
+            PermissionProfile::workspace_write().to_legacy_sandbox_policy(cwd.path())?,
+            SandboxPolicy::new_workspace_write_policy()
         );
+        Ok(())
     }
 
     #[test]
     fn permission_profile_round_trip_preserves_disabled_sandbox() -> Result<()> {
         let cwd = tempdir()?;
-        let permission_profile =
-            PermissionProfile::from_legacy_sandbox_policy(&SandboxPolicy::DangerFullAccess);
+        let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+            &SandboxPolicy::DangerFullAccess,
+            cwd.path(),
+        );
 
         assert_eq!(permission_profile, PermissionProfile::Disabled);
         assert_eq!(
@@ -2964,7 +3165,8 @@ mod tests {
         let sandbox_policy = SandboxPolicy::ExternalSandbox {
             network_access: crate::protocol::NetworkAccess::Restricted,
         };
-        let permission_profile = PermissionProfile::from_legacy_sandbox_policy(&sandbox_policy);
+        let permission_profile =
+            PermissionProfile::from_legacy_sandbox_policy_for_cwd(&sandbox_policy, cwd.path());
 
         assert_eq!(
             permission_profile,
@@ -3040,10 +3242,23 @@ mod tests {
         assert_eq!(
             items,
             vec![FunctionCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,Zm9v".to_string(),
+                image: ImageReference::Inline {
+                    image_url: Arc::from("data:image/png;base64,Zm9v"),
+                },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             }]
         );
+    }
+
+    #[test]
+    fn tool_audio_references_round_trip_in_the_responses_wire_shape() {
+        for wire in [
+            serde_json::json!({"type":"input_audio","audio_url":"data:audio/wav;base64,QQ=="}),
+            serde_json::json!({"type":"input_audio","file_id":"file-clip"}),
+        ] {
+            let part: FunctionCallOutputContentItem = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(part).unwrap(), wire);
+        }
     }
 
     #[test]
@@ -3065,12 +3280,12 @@ mod tests {
         assert_eq!(
             convert_mcp_content_to_items(&contents),
             vec![
-                FunctionCallOutputContentItem::InputAudio {
-                    audio_url: "data:audio/wav;base64,Zm9v".to_string(),
-                },
-                FunctionCallOutputContentItem::InputAudio {
-                    audio_url: "data:audio/ogg;base64,YmFy".to_string(),
-                },
+                FunctionCallOutputContentItem::inline_audio(
+                    "data:audio/wav;base64,Zm9v".to_string()
+                ),
+                FunctionCallOutputContentItem::inline_audio(
+                    "data:audio/ogg;base64,YmFy".to_string()
+                ),
             ]
         );
     }
@@ -3097,7 +3312,9 @@ mod tests {
                 text: "line 1".to_string(),
             },
             FunctionCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image: ImageReference::Inline {
+                    image_url: Arc::from("data:image/png;base64,AAA"),
+                },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
             FunctionCallOutputContentItem::InputText {
@@ -3116,12 +3333,12 @@ mod tests {
                 text: "   ".to_string(),
             },
             FunctionCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image: ImageReference::Inline {
+                    image_url: Arc::from("data:image/png;base64,AAA"),
+                },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
-            FunctionCallOutputContentItem::InputAudio {
-                audio_url: "data:audio/wav;base64,AAA".to_string(),
-            },
+            FunctionCallOutputContentItem::inline_audio("data:audio/wav;base64,AAA".to_string()),
             FunctionCallOutputContentItem::EncryptedContent {
                 encrypted_content: "enc_opaque".to_string(),
             },
@@ -3145,7 +3362,9 @@ mod tests {
                 text: "line 1".to_string(),
             },
             FunctionCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image: ImageReference::Inline {
+                    image_url: Arc::from("data:image/png;base64,AAA"),
+                },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
         ]);
@@ -3168,6 +3387,8 @@ mod tests {
         assert_eq!(
             item,
             ResponseItem::FunctionCall {
+                status: None,
+                encrypted_content: None,
                 id: None,
                 name: "mcp__codex_apps__gmail_get_recent_emails".to_string(),
                 namespace: Some("mcp__codex_apps__gmail".to_string()),
@@ -3287,7 +3508,7 @@ mod tests {
             exec_policy
                 .add_prefix_rule(
                     &[format!("tool-{i:03}"), "x".repeat(500)],
-                    codex_execpolicy::Decision::Allow,
+                    codex_execpolicy_rules::Decision::Allow,
                 )
                 .expect("add rule");
         }
@@ -3357,7 +3578,7 @@ mod tests {
         let malformed_audio =
             serde_json::to_string(&content[2]).expect("serialize malformed audio");
         assert_eq!(
-            call_tool_result.as_function_call_output_payload(),
+            call_tool_result.as_function_call_output_payload(McpOutputMode::PreferStructured),
             FunctionCallOutputPayload {
                 body: FunctionCallOutputBody::ContentItems(vec![
                     FunctionCallOutputContentItem::InputText {
@@ -3376,23 +3597,120 @@ mod tests {
     }
 
     #[test]
-    fn preserves_structured_mcp_content() {
+    fn preserves_structured_and_unstructured_mcp_content() {
         let call_tool_result = CallToolResult {
-            content: vec![serde_json::json!({"type":"text","text":"ignored"})],
-            structured_content: Some(serde_json::json!({"result":"structured"})),
+            content: vec![
+                serde_json::json!({"type":"text","text":r#"{"changed":true}"#}),
+                serde_json::json!({"type":"image","data":"before","mimeType":"image/png"}),
+                serde_json::json!({"type":"text","text":"The page changed"}),
+                serde_json::json!({"type":"image","data":"after","mimeType":"image/png"}),
+                serde_json::json!({"type":"text","text":r#"{ "changed": true }"#}),
+                serde_json::json!({"type":"audio","data":"clip","mimeType":"audio/wav"}),
+            ],
+            structured_content: Some(serde_json::json!({"changed":true})),
             is_error: Some(false),
             meta: None,
         };
 
         assert_eq!(
-            call_tool_result.as_function_call_output_payload(),
+            call_tool_result.as_function_call_output_payload(McpOutputMode::PreferStructured),
             FunctionCallOutputPayload {
-                body: FunctionCallOutputBody::Text(
-                    serde_json::json!({"result":"structured"}).to_string(),
-                ),
+                body: FunctionCallOutputBody::Text(r#"{"changed":true}"#.into()),
                 success: Some(true),
             }
         );
+        assert_eq!(
+            call_tool_result.as_function_call_output_payload(McpOutputMode::PreserveBoth),
+            FunctionCallOutputPayload {
+                body: FunctionCallOutputBody::ContentItems(vec![
+                    FunctionCallOutputContentItem::InputText {
+                        text: r#"{"changed":true}"#.into(),
+                    },
+                    FunctionCallOutputContentItem::InputImage {
+                        image: ImageReference::Inline {
+                            image_url: "data:image/png;base64,before".into(),
+                        },
+                        detail: Some(DEFAULT_IMAGE_DETAIL),
+                    },
+                    FunctionCallOutputContentItem::InputText {
+                        text: "The page changed".into(),
+                    },
+                    FunctionCallOutputContentItem::InputImage {
+                        image: ImageReference::Inline {
+                            image_url: "data:image/png;base64,after".into(),
+                        },
+                        detail: Some(DEFAULT_IMAGE_DETAIL),
+                    },
+                    FunctionCallOutputContentItem::inline_audio(
+                        "data:audio/wav;base64,clip".into()
+                    ),
+                ]),
+                success: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn equivalent_mcp_json_fallbacks_leave_a_text_payload() {
+        let structured = serde_json::json!({"a": 1, "b": [true]});
+        let result = CallToolResult {
+            content: vec![
+                serde_json::json!({"type": "text", "text": structured.to_string()}),
+                serde_json::json!({"type": "text", "text": r#"{ "b": [true], "a": 1.0 }"#}),
+            ],
+            structured_content: Some(structured.clone()),
+            is_error: None,
+            meta: None,
+        };
+
+        assert_eq!(
+            result.as_function_call_output_payload(McpOutputMode::PreserveBoth),
+            FunctionCallOutputPayload {
+                body: FunctionCallOutputBody::Text(structured.to_string()),
+                success: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn mixed_mcp_output_keeps_distinct_or_annotated_text_and_errors() {
+        use serde_json::json;
+
+        let copy = r#"{"n":1}"#;
+        for (block, is_error) in [
+            (json!({"type":"text", "text":r#"{"n":2}"#}), false),
+            (
+                json!({"type":"text", "text":r#"{"n":1.00000000000000001}"#}),
+                false,
+            ),
+            (json!({"type":"text", "text":r#"{"n":2,"n":1}"#}), false),
+            (
+                json!({"type":"text", "text":format!("{copy} notes")}),
+                false,
+            ),
+            (json!({"type":"text", "text":copy, "annotations":{}}), false),
+            (json!({"type":"text", "text":copy, "_meta":{}}), false),
+            (json!({"type":"text", "text":copy}), true),
+        ] {
+            let text = block["text"].as_str().unwrap().to_owned();
+            let result = CallToolResult {
+                content: vec![block],
+                structured_content: Some(json!({"n": 1})),
+                is_error: Some(is_error),
+                meta: None,
+            };
+            assert_eq!(
+                result.as_function_call_output_payload(McpOutputMode::PreserveBoth),
+                FunctionCallOutputPayload {
+                    body: FunctionCallOutputBody::ContentItems(vec![
+                        FunctionCallOutputContentItem::InputText { text: copy.into() },
+                        FunctionCallOutputContentItem::InputText { text },
+                    ]),
+                    success: Some(!is_error),
+                },
+                "{result:?}"
+            );
+        }
     }
 
     #[test]
@@ -3420,7 +3738,9 @@ mod tests {
                     text: "caption".into(),
                 },
                 FunctionCallOutputContentItem::InputImage {
-                    image_url: "data:image/png;base64,BASE64".into(),
+                    image: ImageReference::Inline {
+                        image_url: "data:image/png;base64,BASE64".into(),
+                    },
                     detail: Some(DEFAULT_IMAGE_DETAIL),
                 },
             ]
@@ -3460,9 +3780,9 @@ mod tests {
                     FunctionCallOutputContentItem::InputText {
                         text: "caption".into(),
                     },
-                    FunctionCallOutputContentItem::InputAudio {
-                        audio_url: "data:audio/wav;base64,BASE64".into(),
-                    },
+                    FunctionCallOutputContentItem::inline_audio(
+                        "data:audio/wav;base64,BASE64".into()
+                    ),
                 ]),
                 success: Some(true),
             }
@@ -3495,7 +3815,9 @@ mod tests {
             name: None,
             output: FunctionCallOutputPayload::from_content_items(vec![
                 FunctionCallOutputContentItem::InputImage {
-                    image_url: "data:image/png;base64,BASE64".into(),
+                    image: ImageReference::Inline {
+                        image_url: "data:image/png;base64,BASE64".into(),
+                    },
                     detail: Some(DEFAULT_IMAGE_DETAIL),
                 },
             ]),
@@ -3512,13 +3834,19 @@ mod tests {
 
     #[test]
     fn serializes_encrypted_function_output_content_as_array() -> Result<()> {
+        let result = CallToolResult {
+            content: vec![serde_json::json!({
+                "type": "text",
+                "text": "enc_opaque",
+                "_meta": {"codex/encryptedContent": true},
+            })],
+            structured_content: Some(serde_json::json!({"result":"private"})),
+            is_error: Some(false),
+            meta: None,
+        };
         let item = ResponseInputItem::FunctionCallOutput {
             call_id: "call1".into(),
-            output: FunctionCallOutputPayload::from_content_items(vec![
-                FunctionCallOutputContentItem::EncryptedContent {
-                    encrypted_content: "enc_opaque".into(),
-                },
-            ]),
+            output: result.as_function_call_output_payload(McpOutputMode::PreserveBoth),
         };
 
         let json = serde_json::to_value(&item)?;
@@ -3541,12 +3869,20 @@ mod tests {
 
     #[test]
     fn preserves_existing_image_data_urls() -> Result<()> {
+        let urls = [
+            "data:image/png;base64,BASE64",
+            "DaTa:image/png;base64,BASE64",
+        ];
         let call_tool_result = CallToolResult {
-            content: vec![serde_json::json!({
-                "type": "image",
-                "data": "data:image/png;base64,BASE64",
-                "mimeType": "image/png"
-            })],
+            content: urls
+                .map(|url| {
+                    serde_json::json!({
+                        "type": "image",
+                        "data": url,
+                        "mimeType": "image/png"
+                    })
+                })
+                .into(),
             structured_content: None,
             is_error: Some(false),
             meta: None,
@@ -3556,13 +3892,14 @@ mod tests {
         let Some(items) = payload.content_items() else {
             panic!("expected content items");
         };
-        let items = items.to_vec();
         assert_eq!(
             items,
-            vec![FunctionCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,BASE64".into(),
+            &urls.map(|url| FunctionCallOutputContentItem::InputImage {
+                image: ImageReference::Inline {
+                    image_url: url.into(),
+                },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
-            }]
+            })
         );
 
         Ok(())
@@ -3592,7 +3929,9 @@ mod tests {
         assert_eq!(
             items,
             vec![FunctionCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,BASE64".into(),
+                image: ImageReference::Inline {
+                    image_url: "data:image/png;base64,BASE64".into(),
+                },
                 detail: Some(ImageDetail::Original),
             }]
         );
@@ -3624,7 +3963,9 @@ mod tests {
         assert_eq!(
             items,
             vec![FunctionCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,BASE64".into(),
+                image: ImageReference::Inline {
+                    image_url: "data:image/png;base64,BASE64".into(),
+                },
                 detail: Some(ImageDetail::High),
             }]
         );
@@ -3647,7 +3988,9 @@ mod tests {
                 text: "note".into(),
             },
             FunctionCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,XYZ".into(),
+                image: ImageReference::Inline {
+                    image_url: "data:image/png;base64,XYZ".into(),
+                },
                 detail: None,
             },
         ];
@@ -3829,9 +4172,10 @@ mod tests {
         for (json_literal, expected_id, expected_action, expected_status) in cases {
             let parsed: ResponseItem = serde_json::from_str(json_literal)?;
             let expected = ResponseItem::WebSearchCall {
-                id: expected_id.clone(),
-                status: expected_status.clone(),
-                action: expected_action.clone(),
+                encrypted_content: None,
+                id: expected_id,
+                status: expected_status,
+                action: expected_action,
                 internal_chat_message_metadata_passthrough: None,
             };
             assert_eq!(parsed, expected);
@@ -3839,175 +4183,6 @@ mod tests {
             let serialized = serde_json::to_value(&parsed)?;
             let expected_serialized: serde_json::Value = serde_json::from_str(json_literal)?;
             assert_eq!(serialized, expected_serialized);
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn serializes_image_user_input_without_tags() -> Result<()> {
-        let image_url = "data:image/png;base64,abc".to_string();
-
-        let item = ResponseInputItem::from(vec![UserInput::Image {
-            image_url: image_url.clone(),
-            detail: None,
-        }]);
-
-        match item {
-            ResponseInputItem::Message { content, .. } => {
-                let expected = vec![ContentItem::InputImage {
-                    image_url,
-                    detail: Some(DEFAULT_IMAGE_DETAIL),
-                }];
-                assert_eq!(content, expected);
-            }
-            other => panic!("expected message response but got {other:?}"),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn serializes_audio_user_input_without_tags() -> Result<()> {
-        let audio_url = "data:audio/wav;base64,abc".to_string();
-
-        let item = ResponseInputItem::from(vec![UserInput::Audio {
-            audio_url: audio_url.clone(),
-        }]);
-
-        assert_eq!(
-            item,
-            ResponseInputItem::Message {
-                role: "user".to_string(),
-                content: vec![ContentItem::InputAudio { audio_url }],
-                phase: None,
-            }
-        );
-        assert_eq!(
-            serde_json::to_value(item)?,
-            serde_json::json!({
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {
-                        "type": "input_audio",
-                        "audio_url": "data:audio/wav;base64,abc",
-                    },
-                ],
-            })
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn serializes_local_audio_user_input_with_label_and_data_url() -> Result<()> {
-        let temp_dir = tempdir()?;
-        for (extension, mime) in [
-            ("wav", "audio/wav"),
-            ("mp3", "audio/mpeg"),
-            ("m4a", "audio/mp4"),
-            ("webm", "audio/webm"),
-            ("ogg", "audio/ogg"),
-        ] {
-            let audio_path = temp_dir.path().join(format!("sample.{extension}"));
-            std::fs::write(&audio_path, b"audio")?;
-
-            let item = ResponseInputItem::from(vec![UserInput::LocalAudio {
-                path: audio_path.clone(),
-            }]);
-
-            assert_eq!(
-                item,
-                ResponseInputItem::Message {
-                    role: "user".to_string(),
-                    content: vec![
-                        ContentItem::InputText {
-                            text: local_audio_open_tag_text_with_path(
-                                /*label_number*/ 1,
-                                &audio_path,
-                            ),
-                        },
-                        ContentItem::InputAudio {
-                            audio_url: format!("data:{mime};base64,YXVkaW8="),
-                        },
-                        ContentItem::InputText {
-                            text: audio_close_tag_text(),
-                        },
-                    ],
-                    phase: None,
-                }
-            );
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn replaces_unsupported_local_audio_format_with_placeholder() -> Result<()> {
-        let temp_dir = tempdir()?;
-        let audio_path = temp_dir.path().join("sample.flac");
-        std::fs::write(&audio_path, b"audio")?;
-
-        let item = ResponseInputItem::from(vec![UserInput::LocalAudio {
-            path: audio_path.clone(),
-        }]);
-
-        assert_eq!(
-            item,
-            ResponseInputItem::Message {
-                role: "user".to_string(),
-                content: vec![ContentItem::InputText {
-                    text: format!(
-                        "Codex cannot attach audio at `{}`: unsupported audio format; use wav, mp3, m4a, webm, or ogg.",
-                        audio_path.display()
-                    ),
-                }],
-                phase: None,
-            }
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn replaces_unreadable_local_audio_with_placeholder() {
-        let audio_path = PathBuf::from("missing.wav");
-
-        let item = ResponseInputItem::from(vec![UserInput::LocalAudio { path: audio_path }]);
-
-        let ResponseInputItem::Message { content, .. } = item else {
-            panic!("expected message response");
-        };
-        let [ContentItem::InputText { text }] = content.as_slice() else {
-            panic!("expected local audio error placeholder");
-        };
-        assert!(
-            text.starts_with("Codex could not read the local audio at `missing.wav`: "),
-            "unexpected placeholder: {text}"
-        );
-    }
-
-    #[test]
-    fn image_user_input_preserves_requested_detail() -> Result<()> {
-        let image_url = "data:image/png;base64,abc".to_string();
-
-        let item = ResponseInputItem::from(vec![UserInput::Image {
-            image_url: image_url.clone(),
-            detail: Some(ImageDetail::Original),
-        }]);
-
-        match item {
-            ResponseInputItem::Message { content, .. } => {
-                assert_eq!(
-                    content.first(),
-                    Some(&ContentItem::InputImage {
-                        image_url,
-                        detail: Some(ImageDetail::Original),
-                    })
-                );
-            }
-            other => panic!("expected message response but got {other:?}"),
         }
 
         Ok(())
@@ -4030,6 +4205,7 @@ mod tests {
         assert_eq!(
             parsed,
             ResponseItem::ToolSearchCall {
+                encrypted_content: None,
                 id: None,
                 call_id: Some("search-1".to_string()),
                 status: None,
@@ -4147,6 +4323,7 @@ mod tests {
         assert_eq!(
             parsed_call,
             ResponseItem::ToolSearchCall {
+                encrypted_content: None,
                 id: None,
                 call_id: None,
                 status: Some("completed".to_string()),
@@ -4183,101 +4360,6 @@ mod tests {
     }
 
     #[test]
-    fn mixed_remote_and_local_images_share_label_sequence() -> Result<()> {
-        let image_url = "data:image/png;base64,abc".to_string();
-        let dir = tempdir()?;
-        let local_path = dir.path().join("local.png");
-        std::fs::write(&local_path, TINY_PNG_BYTES)?;
-
-        let item = ResponseInputItem::from(vec![
-            UserInput::Image {
-                image_url: image_url.clone(),
-                detail: None,
-            },
-            UserInput::LocalImage {
-                path: local_path.clone(),
-                detail: None,
-            },
-        ]);
-
-        match item {
-            ResponseInputItem::Message { content, .. } => {
-                assert_eq!(
-                    content.first(),
-                    Some(&ContentItem::InputImage {
-                        image_url,
-                        detail: Some(DEFAULT_IMAGE_DETAIL),
-                    })
-                );
-                assert_eq!(
-                    content.get(1),
-                    Some(&ContentItem::InputText {
-                        text: local_image_open_tag_text_with_path(
-                            /*label_number*/ 2,
-                            &local_path
-                        ),
-                    })
-                );
-                assert!(matches!(
-                    content.get(2),
-                    Some(ContentItem::InputImage { .. })
-                ));
-                assert_eq!(
-                    content.get(3),
-                    Some(&ContentItem::InputText {
-                        text: image_close_tag_text(),
-                    })
-                );
-            }
-            other => panic!("expected message response but got {other:?}"),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn mixed_remote_and_local_audio_share_label_sequence() -> Result<()> {
-        let audio_url = "data:audio/wav;base64,abc".to_string();
-        let dir = tempdir()?;
-        let local_path = dir.path().join("local.mp3");
-        std::fs::write(&local_path, b"audio")?;
-
-        let item = ResponseInputItem::from(vec![
-            UserInput::Audio {
-                audio_url: audio_url.clone(),
-            },
-            UserInput::LocalAudio {
-                path: local_path.clone(),
-            },
-        ]);
-
-        assert_eq!(
-            item,
-            ResponseInputItem::Message {
-                role: "user".to_string(),
-                content: vec![
-                    ContentItem::InputAudio { audio_url },
-                    ContentItem::InputText {
-                        text: local_audio_open_tag_text_with_path(
-                            /*label_number*/ 2,
-                            &local_path,
-                        ),
-                    },
-                    ContentItem::InputAudio {
-                        audio_url: "data:audio/mpeg;base64,YXVkaW8=".to_string(),
-                    },
-                    ContentItem::InputText {
-                        text: audio_close_tag_text(),
-                    },
-                ],
-                phase: None,
-            }
-        );
-
-        Ok(())
-    }
-
-    #[test]
     fn local_image_open_tag_preserves_path() {
         assert_eq!(
             local_image_open_tag_text_with_path(
@@ -4286,133 +4368,5 @@ mod tests {
             ),
             r#"<image name=[Image #1] path="/tmp/a&"<b>.png">"#
         );
-    }
-
-    #[test]
-    fn local_image_user_input_preserves_requested_detail() -> Result<()> {
-        let dir = tempdir()?;
-        let local_path = dir.path().join("local.png");
-        std::fs::write(&local_path, TINY_PNG_BYTES)?;
-
-        let item = ResponseInputItem::from(vec![UserInput::LocalImage {
-            path: local_path,
-            detail: Some(ImageDetail::Original),
-        }]);
-
-        match item {
-            ResponseInputItem::Message { content, .. } => {
-                assert!(matches!(
-                    content.get(1),
-                    Some(ContentItem::InputImage {
-                        detail: Some(ImageDetail::Original),
-                        ..
-                    })
-                ));
-            }
-            other => panic!("expected message response but got {other:?}"),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn local_image_read_error_adds_placeholder() -> Result<()> {
-        let dir = tempdir()?;
-        let missing_path = dir.path().join("missing-image.png");
-
-        let item = ResponseInputItem::from(vec![UserInput::LocalImage {
-            path: missing_path.clone(),
-            detail: None,
-        }]);
-
-        match item {
-            ResponseInputItem::Message { content, .. } => {
-                assert_eq!(content.len(), 1);
-                match &content[0] {
-                    ContentItem::InputText { text } => {
-                        let display_path = missing_path.display().to_string();
-                        assert!(
-                            text.contains(&display_path),
-                            "placeholder should mention missing path: {text}"
-                        );
-                        assert!(
-                            text.contains("could not read"),
-                            "placeholder should mention read issue: {text}"
-                        );
-                    }
-                    other => panic!("expected placeholder text but found {other:?}"),
-                }
-            }
-            other => panic!("expected message response but got {other:?}"),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn local_image_non_image_adds_placeholder() -> Result<()> {
-        let dir = tempdir()?;
-        let json_path = dir.path().join("example.json");
-        std::fs::write(&json_path, br#"{"hello":"world"}"#)?;
-
-        let item = ResponseInputItem::from(vec![UserInput::LocalImage {
-            path: json_path.clone(),
-            detail: None,
-        }]);
-
-        match item {
-            ResponseInputItem::Message { content, .. } => {
-                assert_eq!(content.len(), 1);
-                match &content[0] {
-                    ContentItem::InputText { text } => {
-                        assert!(
-                            text.contains("unsupported image `application/json`"),
-                            "placeholder should mention unsupported image MIME: {text}"
-                        );
-                        assert!(
-                            text.contains(&json_path.display().to_string()),
-                            "placeholder should mention path: {text}"
-                        );
-                    }
-                    other => panic!("expected placeholder text but found {other:?}"),
-                }
-            }
-            other => panic!("expected message response but got {other:?}"),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn local_image_unsupported_image_format_adds_placeholder() -> Result<()> {
-        let dir = tempdir()?;
-        let svg_path = dir.path().join("example.svg");
-        std::fs::write(
-            &svg_path,
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"#,
-        )?;
-
-        let item = ResponseInputItem::from(vec![UserInput::LocalImage {
-            path: svg_path.clone(),
-            detail: None,
-        }]);
-
-        match item {
-            ResponseInputItem::Message { content, .. } => {
-                assert_eq!(content.len(), 1);
-                let expected = format!(
-                    "Codex cannot attach image at `{}`: unsupported image `image/svg+xml`.",
-                    svg_path.display()
-                );
-                match &content[0] {
-                    ContentItem::InputText { text } => assert_eq!(text, &expected),
-                    other => panic!("expected placeholder text but found {other:?}"),
-                }
-            }
-            other => panic!("expected message response but got {other:?}"),
-        }
-
-        Ok(())
     }
 }

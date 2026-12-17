@@ -1,5 +1,4 @@
-//! Search bindings shared by normal and operator-pending input. Existing explicit Vim
-//! bindings win over new defaults; explicit search conflicts remain configuration errors.
+//! Defaults for transcript actions and Vim search yield to explicit bindings.
 
 use super::bindings::configured_binding_for_action;
 use super::*;
@@ -25,8 +24,54 @@ impl Default for VimSearchKeymap {
     }
 }
 
-impl RuntimeKeymap {
-    pub(super) fn configure_vim_search(&mut self, config: &TuiKeymap) -> Result<(), String> {
+impl RuntimeKeymapData {
+    pub(super) fn configure_transcript_and_vim_defaults(
+        &mut self,
+        config: &TuiKeymap,
+    ) -> Result<(), String> {
+        for (context, name) in [
+            (KeymapContext::Global, "find_transcript"),
+            (KeymapContext::Pager, "find"),
+            (KeymapContext::Pager, "mark_markdown"),
+        ] {
+            let target = bindings::KeymapActionId {
+                context,
+                action: name,
+            };
+            if configured_binding_for_action(config, target).is_some_and(Option::is_some) {
+                continue;
+            }
+            let conflicts = |action: bindings::KeymapActionId| {
+                action.overlaps(target)
+                    || name == "mark_markdown"
+                        && KeymapContextSet::transcript().contains_action(action)
+                    || context == KeymapContext::Global && action.context == KeymapContext::Approval
+            };
+            let configured: Vec<_> = runtime_action_bindings(self)
+                .filter(|action| {
+                    conflicts(action.id)
+                        && bindings::configured_binding_for_action(config, action.id)
+                            .is_some_and(Option::is_some)
+                })
+                .flat_map(|action| action.bindings.iter().copied())
+                .chain(
+                    self.chords
+                        .bindings
+                        .iter()
+                        .filter(|chord| conflicts(chord.action))
+                        .map(|chord| chord.chord.prefix),
+                )
+                .collect();
+            let bindings = match name {
+                "find_transcript" => &mut self.app.find_transcript,
+                "mark_markdown" => &mut self.pager.mark_markdown,
+                _ => &mut self.pager.find,
+            };
+            bindings.retain(|binding| {
+                let (code, modifiers) = binding.parts();
+                !configured.is_pressed(KeyEvent::new(code, modifiers))
+            });
+        }
         let others: Vec<_> = runtime_action_bindings(self)
             .filter(|binding| {
                 matches!(

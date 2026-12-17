@@ -31,7 +31,10 @@ async fn experimental_features_rpc_paginates_thread_config_and_bounds_bad_server
                         request.params,
                         Some(json!({
                             "cursor": if page == 0 { None } else { Some(page.to_string()) },
-                            "limit": 100, "threadId": thread_id.to_string()
+                            "limit": 100,
+                            "threadId": thread_id.to_string(),
+                            "names": null,
+                            "compact": null
                         }))
                     );
                     page += 1;
@@ -65,6 +68,7 @@ async fn experimental_features_rpc_paginates_thread_config_and_bounds_bad_server
             page
         });
         let client = RemoteAppServerClient::connect(RemoteAppServerConnectArgs {
+            required_human_approval: true,
             endpoint: RemoteAppServerEndpoint::WebSocket {
                 websocket_url: url,
                 auth_token: None,
@@ -81,7 +85,7 @@ async fn experimental_features_rpc_paginates_thread_config_and_bounds_bad_server
         let (tx, rx) = oneshot::channel();
         fetch(
             AppServerRequestHandle::Remote(client.request_handle()),
-            thread_id,
+            Some(thread_id),
             "tui-experimental-features",
             tx,
         );
@@ -126,7 +130,7 @@ async fn experimental_features_rpc_paginates_thread_config_and_bounds_bad_server
                 let (tx, rx) = oneshot::channel();
                 fetch(
                     AppServerRequestHandle::Remote(client.request_handle()),
-                    thread_id,
+                    Some(thread_id),
                     "tui-experimental-features",
                     tx,
                 );
@@ -180,6 +184,7 @@ async fn experimental_feature_writes_use_server_defaults_and_refresh_configured_
                     "initialize" => json!({"userAgent": "experimental-test"}),
                     "experimentalFeature/list" => {
                         json!({"data": [
+                            {"name": "daemon_auto_start", "stage": "beta", "displayName": null, "description": null, "announcement": null, "enabled": !wrote || scenario == "overridden", "defaultEnabled": false},
                             {"name": "default_off", "stage": "beta", "displayName": null, "description": null, "announcement": null, "enabled": !wrote || scenario == "overridden", "defaultEnabled": false},
                             {"name": "default_on", "stage": "beta", "displayName": null, "description": null, "announcement": null, "enabled": !wrote, "defaultEnabled": true},
                             {"name": "new_server_feature", "stage": "beta", "displayName": null, "description": null, "announcement": null, "enabled": wrote, "defaultEnabled": false}
@@ -190,6 +195,7 @@ async fn experimental_feature_writes_use_server_defaults_and_refresh_configured_
                             request.params,
                             Some(json!({
                                 "edits": [
+                                    {"keyPath": "features.\"daemon_auto_start\"", "value": false, "mergeStrategy": "replace"},
                                     {"keyPath": "features.\"default_off\"", "value": null, "mergeStrategy": "replace"},
                                     {"keyPath": "features.\"default_on\"", "value": false, "mergeStrategy": "replace"},
                                     {"keyPath": "features.\"new_server_feature\"", "value": true, "mergeStrategy": "replace"}
@@ -226,6 +232,7 @@ async fn experimental_feature_writes_use_server_defaults_and_refresh_configured_
             handle,
             thread_id,
             vec![
+                ("daemon_auto_start".to_string(), false),
                 ("default_off".to_string(), false),
                 ("default_on".to_string(), false),
                 ("new_server_feature".to_string(), true),
